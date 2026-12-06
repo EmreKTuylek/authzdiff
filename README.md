@@ -25,13 +25,32 @@ AuthzDiff decides, and where it runs.
 | [Auth Analyzer](https://github.com/simioni87/auth_analyzer) | Burp extension | SAME (identical body), SIMILAR (same code, body length ±5%), DIFFERENT. Strong at extracting CSRF tokens and session values per role | Yes |
 | [Caido Autorize](https://docs.caido.io/app/tutorials/autorize) | Caido plugin | ALLOW / DENY / UNCERTAIN, overridable with HTTPQL rules | Yes |
 | [possession](https://github.com/bugsyhewitt/possession) | Go CLI | Owner baseline, verdict ladder with confidence bands, owner markers (optionally learned), many mutators. HAR, OpenAPI, Postman, Burp input; SARIF/JSON/Markdown out | Opt-in |
-| **AuthzDiff** | One Python file, no dependencies | Similarity plus *why*: object ID in the URL (LIKELY vs SAME), anonymous column (PUBLIC), A's markers learned from `/me`-style endpoints (LEAK) | No, GET only by default |
+| **AuthzDiff** | One Python file, no dependencies | Structural similarity plus *why*: object ID in the URL (LIKELY vs SAME), anonymous column (PUBLIC), A's markers learned from `/me`-style endpoints (LEAK), A's secrets in another identity's response (EXPOSED), B's own traffic as a baseline (`--peer`) | No, GET and GraphQL queries only by default |
+
+### Measured, not claimed
+
+On two deliberately vulnerable APIs with hand-labelled ground truth (48 request/identity units,
+11 vulnerable), AuthzDiff's rule against the other tools' decision rules applied to the **same
+recorded responses**:
+
+| Approach | Precision | Recall | F1 |
+| --- | --- | --- | --- |
+| **AuthzDiff** (default, no markers configured) | **0.83** | 0.91 | **0.87** |
+| Autorize rule (exact body equality) | 0.42 | 1.00 | 0.59 |
+| Auth Analyzer rule (same status, length ±5 %) | 0.37 | 1.00 | 0.54 |
+
+Exact-equality rules catch every textbook IDOR but also flag every page that looks the same for
+two users. AuthzDiff gives up one unit (a resource anonymous can read too, reported on the anon
+row instead) for a fifth of the false positives. Caveats, matter-of-factly: two training apps,
+synthetic HARs, near-identical fresh accounts, and emulations of the plugins' documented rules,
+not the plugins with their detectors configured. Method, labels and every row:
+[bench/README.md](bench/README.md), [bench/RESULTS.md](bench/RESULTS.md).
 
 Where AuthzDiff is the better pick: you have a HAR, not a running Burp; you want to read the
-whole tool before pointing it at a bug bounty target (under 400 lines, stdlib only); you want a
-report that explains each verdict instead of a confidence score. Where it is not: write
-operations (BFLA), CSRF-token refresh, IDs carried in JSON or GraphQL bodies, OpenAPI input.
-For those, use Auth Analyzer or possession.
+whole tool before pointing it at a bug bounty target (one file, stdlib only); you want a
+report that explains each verdict instead of a confidence score; you want SARIF for CI. Where
+it is not: write operations (BFLA), CSRF-token refresh, IDs carried in JSON request bodies,
+OpenAPI input. For those, use Auth Analyzer or possession.
 
 ## Usage
 
@@ -53,11 +72,14 @@ To see every replay in Burp's history, add `--proxy http://127.0.0.1:8080 --inse
 | `--unsafe` | off | Also replay POST/PUT/PATCH/DELETE. **They can change data** |
 | `--no-same` | off | Keep LIKELY on URLs without an object ID. Use it for admin-vs-user (BFLA) runs |
 | `--no-learn` | off | Do not learn A's markers from ID-less endpoints |
+| `--peer NAME=PATH` | none | A HAR of identity NAME browsing its *own* objects. See [Peer HAR](#peer-har) |
+| `--no-graphql` | off | Do not replay GraphQL queries |
 | `-o, --out` | `authzdiff-report.md` | Report path |
 | `--json` | off | Also write the raw results as JSON |
+| `--sarif` | off | Also write the findings as SARIF 2.1.0 (GitHub code scanning, CI) |
 
-The exit code is 1 when there is at least one LEAK, ANON or LIKELY, so the tool can gate a
-script. Start with `--dry-run` on a new HAR.
+The exit code is 1 when there is at least one finding (LEAK, EXPOSED, ANON or LIKELY), so the
+tool can gate a script. Start with `--dry-run` on a new HAR.
 
 ### Config
 
@@ -90,14 +112,45 @@ You usually don't need to write markers. Endpoints without an object ID in the U
 3. What is left belongs to A. If any of it shows up in another identity's response anywhere
    else, that row is a LEAK, for the anonymous identity too.
 
+4. A value the anonymous identity also sees on an ID-less 2xx page (a public user directory)
+   is not A's secret, and is dropped.
+
 This costs one extra request per ID-less endpoint. Turn it off with `--no-learn`. Only strings
 of 6+ characters are learned. Short values and numbers match by chance too often.
+
+### Comparing bodies
+
+JSON bodies are compared by structure, not by text: the share of keys both responses have,
+times the share of those keys with equal values. Keys whose values change between A's own two
+replays (timestamps, nonces, request IDs) are ignored. Non-JSON bodies fall back to a text
+diff. So a response that differs from A's only in `generated_at` still reads as the same data.
+
+### Peer HAR
+
+B browsing B's own objects is the best baseline there is. Pass it with `--peer B=b.har`:
+
+- Requests are paired by route shape (`/orders/17` with `/orders/42`). B's own request is
+  replayed as a control. A replay of A's request that looks like B's control and unlike A's is
+  a *measured* SAME (marked `*` in the report); one that looks like A's and unlike B's is
+  LIKELY even without an ID in the URL.
+- A's credentials are sent to B's URLs (`via: swap` rows), which tests the other direction.
+  With two or more differing ID slots (`/users/2/orders/101`), one of A's IDs is swapped in at
+  a time, which catches a parent ID that is checked while the child ID is not.
+- GraphQL requests are not paired yet (they all share one URL).
+
+### GraphQL
+
+POST requests to a GraphQL endpoint are replayed only when every operation in them is a
+`query`. Mutations, subscriptions, introspection and persisted-query hashes are skipped, so
+GraphQL testing stays read-only without `--unsafe`. Object IDs are read from `variables`, and a
+200 with `errors` and null `data` counts as BLOCKED (GraphQL's usual way to say no).
 
 ## Verdicts
 
 | Verdict | Meaning |
 | --- | --- |
 | **LEAK** | A marker of A's appears in the other identity's response. Strongest signal |
+| **EXPOSED** | A credential-like field (`password`, `secret`, `api_key`, `access_token`, `card_number`…) reaches the other identity with A's exact value. OWASP API3, excessive data exposure. Masked values (`****1111`) do not count, and the value itself never appears in the report |
 | **ANON** | The anonymous identity gets A's response on a URL with an object ID. Either a public resource (a product page) or an IDOR with no auth at all. Look at it |
 | **LIKELY** | 2xx, the URL carries an object ID, and the body is at least 90% similar to A's |
 | **CHECK** | 2xx but the body differs. Look at it by hand |
@@ -105,7 +158,7 @@ of 6+ characters are learned. Short values and numbers match by chance too often
 | **PUBLIC** | The anonymous identity gets the same response on a URL without an object ID, so the page is public. B's cell on an ANON row is PUBLIC too |
 | **BLOCKED** | Any non-2xx response, including a redirect to login. A redirect to the *same* place A was sent (a presigned download URL) is compared like a 2xx instead |
 
-Only LEAK, ANON and LIKELY are listed as findings. SAME and PUBLIC stay in the full table.
+Only LEAK, EXPOSED, ANON and LIKELY are listed as findings. SAME and PUBLIC stay in the full table.
 
 If A's own replay is not 2xx, the report warns at the top: the session in the HAR has probably
 expired, and the BLOCKED results on those rows prove nothing. A's markers still count on those
@@ -176,18 +229,22 @@ The HAR was generated by a script calling the API as A, not captured from a brow
 ## Test
 
 ```bash
-python test_authzdiff.py
+python test_authzdiff.py   # core verdicts, safety defaults
+python test_graphql.py     # GraphQL replay, SARIF
+python test_swap.py        # --peer pairing and ID swap
+python test_exposure.py    # EXPOSED, public-value filter
+python bench/test_score.py # benchmark scorer math
 ```
 
-Spins up a local fake API with an IDOR endpoint, a correctly protected endpoint and a public
-endpoint, then checks that each one gets the right verdict.
+Each spins up a local fake API (an IDOR endpoint, a protected one, a public one, a debug
+endpoint that leaks passwords…) and checks that each gets the right verdict.
 
 ## Limitations
 
 - The similarity check reads only the first 20,000 characters of each body.
-- Object IDs are detected in the URL only (numbers, UUIDs, long tokens with digits). An IDOR
-  whose ID sits in a POST or GraphQL body, or uses a name instead of an ID, shows up as SAME.
-  Markers still catch it as LEAK.
+- Object IDs are detected in the URL and in GraphQL variables (numbers, UUIDs, long tokens
+  with digits). An IDOR whose ID sits in a JSON POST body, or uses a name instead of an ID,
+  shows up as SAME. Markers and EXPOSED still catch it.
 - PUBLIC and ANON need an identity with no credentials (`"anon": {}`) in the config.
 - With `--unsafe`, A's request is sent first. If it deletes or consumes the object, B's replay
   fails and a real IDOR reads as BLOCKED. Write-method testing is not this tool's strength.

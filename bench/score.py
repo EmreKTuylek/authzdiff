@@ -52,6 +52,7 @@ def auth_analyzer(base, other):
 APPROACHES = {
     "AuthzDiff default": None,  # filled with mod.FINDINGS
     "AuthzDiff --no-learn": None,
+    "AuthzDiff --peer B": None,
     "Autorize rule": {"Bypassed!"},
     "Autorize rule (??? = positive)": {"Bypassed!", "Is enforced???"},
     "Auth Analyzer rule": {"SAME", "SIMILAR"},
@@ -114,6 +115,10 @@ def score_target(mod, name, run_dir, threshold):
         mod.send = replaying
         runs["AuthzDiff --no-learn"] = mod.run(reqs, config, opener, delay=0, threshold=threshold,
                                                learn=False)
+        # B's own HAR: verdicts on A's rows only (swap rows come after them and have no labels)
+        peers = {"B": mod.load_requests(os.path.join(run_dir, "b.har"), scope)}
+        runs["AuthzDiff --peer B"] = mod.run(reqs, config, opener, delay=0, threshold=threshold,
+                                             peers=peers)[:len(reqs)]
     finally:
         mod.send = real_send
 

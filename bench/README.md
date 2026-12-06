@@ -16,7 +16,7 @@ truth. Latest numbers: [RESULTS.md](RESULTS.md).
   with the line of source or README it rests on. Only GET-replayable read issues are labelled;
   VAmPI's write-only issues are listed as out of scope in its label file.
 - **Unit:** one (request, identity) pair. Positive = AuthzDiff verdict in `FINDINGS`
-  (LEAK, ANON, LIKELY). Precision, recall and F1 per target and pooled.
+  (LEAK, EXPOSED, ANON, LIKELY). Precision, recall and F1 per target and pooled.
 - **Same responses for everyone:** the target is hit once. AuthzDiff's default run goes live
   and every response is recorded; the `--no-learn` run and the rule emulations read the same
   recording, so no approach sees a different server state.

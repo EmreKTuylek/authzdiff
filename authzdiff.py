@@ -429,6 +429,24 @@ def volatile_keys(a, a_again):
     return {_leaf(p) for p in set(fa) & set(fb) if fa[p] != fb[p]} - {None}
 
 
+SENSITIVE_KEY = re.compile(r"^(pass(word|wd)?|.*_password|secret|.*_secret|api_?key|private_?key|"
+                           r"access_?token|refresh_?token|auth_?token|ssn|cvv|card_?num(ber)?)$", re.I)
+
+
+def sensitive_fields(a_body, other_body):
+    """Credential-like fields (password, api_key, secret...) that another identity receives
+    with the very values A gets: excessive data exposure (OWASP API3), whatever the auth
+    verdict. Key names only, never the values, so the report does not repeat the secret."""
+    try:
+        fa, fo = flatten(json.loads(a_body)), flatten(json.loads(other_body))
+    except (ValueError, RecursionError):
+        return []
+    return sorted({_leaf(p) for p, v in fo.items()
+                   if SENSITIVE_KEY.match(_leaf(p) or "") and v not in (None, "", [], {})
+                   and not (isinstance(v, str) and "*" in v)  # masked: ****1111
+                   and fa.get(p) == v})
+
+
 def run(requests, config, opener, delay=1.0, threshold=0.9, learn=True, same=True,
         peers=None, exclude=DANGEROUS):
     strip = config.get("strip", DEFAULT_STRIP)
@@ -466,14 +484,29 @@ def run(requests, config, opener, delay=1.0, threshold=0.9, learn=True, same=Tru
         if i < len(requests) - 1:
             time.sleep(delay)
 
-    # second pass: A's learned values showing up in someone else's response. Anonymous seeing
-    # them is a LEAK too: they were absent from anonymous's response on the learning endpoint.
+    # A learned value that anonymous reads on an ID-less page (a user directory, a public
+    # feed) is public, not A's secret. Anonymous on an object URL does not count: that is
+    # exactly the no-auth IDOR, and it stays ANON/LEAK.
+    anon = [n for n, ident in identities.items() if not ident]
+    for r, (_, others) in zip(requests, bodies):
+        if not has_object_id(r["url"], _ids(r)):
+            for n in anon:
+                if 200 <= others[n][0] < 300:
+                    learned = {m for m in learned if m not in others[n][1]}
+
+    # second pass: A's learned values showing up in someone else's response.
     for row, (b_body, others) in zip(rows, bodies):
         for name, res in row["results"].items():
             body = others[name][1]
             hits = sorted(m for m in learned if m in body and m in b_body)
             if hits and res["verdict"] not in ("BLOCKED", "LEAK"):
                 res["verdict"], res["leaked"] = "LEAK", hits
+            # only where the other identity got A's response (not its own, CHECK), since two
+            # accounts can share a value by chance; equal values are still required
+            exposed = (sensitive_fields(b_body, body)
+                       if res["verdict"] in ("PUBLIC", "ANON", "LIKELY", "SAME") else [])
+            if exposed:
+                res["verdict"], res["leaked"] = "EXPOSED", exposed
     if peers:
         rows += peer_pass(rows, bodies, requests, peers, config, opener, delay, threshold,
                           list(markers) + sorted(learned), volatile, same, exclude)
@@ -634,8 +667,9 @@ def peer_pass(rows, bodies, requests, peers, config, opener, delay, threshold, a
     return swaps
 
 
-RANK = {"LEAK": 0, "ANON": 1, "LIKELY": 2, "CHECK": 3, "SAME": 4, "PUBLIC": 5, "BLOCKED": 6}
-FINDINGS = ("LEAK", "ANON", "LIKELY")
+RANK = {"LEAK": 0, "EXPOSED": 1, "ANON": 2, "LIKELY": 3, "CHECK": 4, "SAME": 5, "PUBLIC": 6,
+        "BLOCKED": 7}
+FINDINGS = ("LEAK", "EXPOSED", "ANON", "LIKELY")
 
 
 def mask_url(url):
@@ -658,7 +692,9 @@ def path(url):
 def report(rows, identities):
     lines = ["# AuthzDiff report", "",
              "Baseline: the identity in the HAR (A). LEAK = one of A's markers is in another "
-             "identity's response; ANON = anonymous gets A's response on a URL with an object ID "
+             "identity's response; EXPOSED = credential-like fields (password, api_key...) reach "
+             "another identity with A's values; "
+             "ANON = anonymous gets A's response on a URL with an object ID "
              "(public, or an IDOR with no auth at all); "
              "LIKELY = 2xx, object ID in the URL, body very similar to A's; "
              "CHECK = 2xx but different, look by hand; SAME = similar but no ID in the URL, "
@@ -677,7 +713,8 @@ def report(rows, identities):
     if not findings:
         lines.append("None.")
     for _, name, row, res in findings:
-        extra = f", leaked: {', '.join(res['leaked'])}" if res["leaked"] else ""
+        what = "fields" if res["verdict"] == "EXPOSED" else "leaked"
+        extra = f", {what}: {', '.join(res['leaked'])}" if res["leaked"] else ""
         tag = f" [swap, {row['owner']}'s object]" if row.get("via") == "swap" else ""
         lines.append(f"- **{res['verdict']}** `{row['method']} {label(row)}` "
                      f"as {name}{tag}: {res['status']} (similarity {res['similarity']}{extra})")
@@ -698,6 +735,7 @@ def report(rows, identities):
 
 RULE_TEXT = {
     "LEAK": "A marker of A's appears in another identity's response",
+    "EXPOSED": "Credential-like fields reach another identity with the values A gets",
     "ANON": "The anonymous identity gets A's response on a request with an object ID",
     "LIKELY": "2xx, object ID in the request, body very similar to A's",
 }

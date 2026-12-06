@@ -163,7 +163,7 @@ def test_cli_sarif_and_skip_note():
     driver = run["tool"]["driver"]
     assert driver["name"] == "AuthzDiff"
     rules = [r["id"] for r in driver["rules"]]
-    assert rules == ["LEAK", "ANON", "LIKELY"]
+    assert rules == list(authzdiff.FINDINGS)
     assert run["results"], run
     for res in run["results"]:
         assert rules[res["ruleIndex"]] == res["ruleId"]
