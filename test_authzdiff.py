@@ -29,6 +29,8 @@ class FakeAPI(BaseHTTPRequestHandler):
             return self._reply(200, '{"version": "1.0"}')
         if user is None:
             return self._reply(302, location="/login")
+        if self.path == "/api/me/cart":  # session-scoped: each user gets their own (empty) cart
+            return self._reply(200, '{"items": []}')
         if self.path == "/api/docs/1":  # IDOR: any logged-in user reads A's doc
             return self._reply(200, json.dumps(DOC))
         if self.path == "/api/docs/2":  # correct owner check
@@ -48,6 +50,7 @@ def har(port):
     return {"log": {"entries": [
         entry("GET", f"{base}/api/docs/1"), entry("GET", f"{base}/api/docs/2"),
         entry("GET", f"{base}/api/public"), entry("GET", f"{base}/api/docs/1"),  # duplicate
+        entry("GET", f"{base}/api/me/cart"),
         entry("POST", f"{base}/api/docs/1/delete"),  # unsafe, skipped by default
         entry("OPTIONS", f"{base}/api/docs/1"),  # CORS preflight: no body, would read as LIKELY
         entry("GET", "https://analytics.example.com/t"),  # out of scope
@@ -65,16 +68,18 @@ def test_end_to_end():
               "markers": ["alice@example.com"]}
     try:
         reqs = authzdiff.load_requests(har_path, "127.0.0.1")
-        assert [urlpath(r["url"]) for r in reqs] == ["/api/docs/1", "/api/docs/2", "/api/public"]
+        assert [urlpath(r["url"]) for r in reqs] == ["/api/docs/1", "/api/docs/2", "/api/public",
+                                                     "/api/me/cart"]
         assert "Accept-Encoding" not in reqs[0]["headers"] and ":authority" not in reqs[0]["headers"]
-        assert len(authzdiff.load_requests(har_path, "127.0.0.1", unsafe=True)) == 5
+        assert len(authzdiff.load_requests(har_path, "127.0.0.1", unsafe=True)) == 6
 
         rows = authzdiff.run(reqs, config, authzdiff.make_opener(), delay=0)
         got = {(urlpath(r["url"]), n): res["verdict"] for r in rows for n, res in r["results"].items()}
         assert got == {
             ("/api/docs/1", "B"): "LEAK", ("/api/docs/1", "anon"): "BLOCKED",  # 302 to login
             ("/api/docs/2", "B"): "BLOCKED", ("/api/docs/2", "anon"): "BLOCKED",
-            ("/api/public", "B"): "LIKELY", ("/api/public", "anon"): "LIKELY",
+            ("/api/public", "B"): "PUBLIC", ("/api/public", "anon"): "PUBLIC",  # anon reads it too
+            ("/api/me/cart", "B"): "SAME", ("/api/me/cart", "anon"): "BLOCKED",  # no ID in URL
         }, got
         md = authzdiff.report(rows, ["B", "anon"])
         assert "**LEAK** `GET /api/docs/1` as B" in md and "sizan: alice@example.com" in md
@@ -96,12 +101,23 @@ def test_report_warns_on_dead_baseline_and_escapes_pipes():
     assert "x=1\\|2" in md, md
 
 
+def test_has_object_id():
+    yes = ["/rest/basket/6", "/api/Users/26?x=1", "/doc?id=42",
+           "/files/3f2a9c1e-8b7d-4e6f-9a01-1234567890ab", "/s/aB3dE5fG7hJ9"]
+    no = ["/rest/user/whoami", "/api/v2/orders", "/rest/deluxe-membership", "/search?q=shoes"]
+    for p in yes:
+        assert authzdiff.has_object_id("http://h" + p), p
+    for p in no:
+        assert not authzdiff.has_object_id("http://h" + p), p
+
+
 def urlpath(u):
     return authzdiff.urlsplit(u).path
 
 
 if __name__ == "__main__":
     test_swap_identity_is_case_insensitive()
+    test_has_object_id()
     test_report_warns_on_dead_baseline_and_escapes_pipes()
     test_end_to_end()
     print("OK")

@@ -98,6 +98,34 @@ def judge(base, other, markers, threshold):
     return ("LIKELY" if sim >= threshold else "CHECK"), sim, []
 
 
+def _is_id(token):
+    return token.isdigit() or (len(token) >= 8 and any(c.isdigit() for c in token)
+                               and all(c.isalnum() or c in "-_" for c in token))
+
+
+def has_object_id(url):
+    """True if the path or query carries something that looks like an object ID.
+
+    ponytail: heuristic on the URL only; IDs in a POST/GraphQL body are not seen.
+    """
+    s = urlsplit(url)
+    values = [v.split("=", 1)[-1] for v in s.query.split("&") if v]
+    return any(_is_id(t) for t in s.path.split("/") + values)
+
+
+def refine(row, identities):
+    """Turn LIKELY into PUBLIC (anon sees it too) or SAME (no ID in the URL: session-scoped)."""
+    res = row["results"]
+    if any(not identities[n] and res[n]["verdict"] == "LIKELY" for n in res):
+        for r in res.values():
+            if r["verdict"] == "LIKELY":
+                r["verdict"] = "PUBLIC"
+    elif not has_object_id(row["url"]):
+        for r in res.values():
+            if r["verdict"] == "LIKELY":
+                r["verdict"] = "SAME"
+
+
 def run(requests, config, opener, delay=1.0, threshold=0.9):
     strip = config.get("strip", ["Cookie", "Authorization"])
     extra = config.get("extra_headers", {})
@@ -114,13 +142,14 @@ def run(requests, config, opener, delay=1.0, threshold=0.9):
             verdict, sim, leaked = judge(base, other, markers, threshold)
             row["results"][name] = {"status": other[0], "verdict": verdict,
                                     "similarity": round(sim, 2), "leaked": leaked}
+        refine(row, config["identities"])
         rows.append(row)
         if i < len(requests) - 1:
             time.sleep(delay)
     return rows
 
 
-RANK = {"LEAK": 0, "LIKELY": 1, "CHECK": 2, "BLOCKED": 3}
+RANK = {"LEAK": 0, "LIKELY": 1, "CHECK": 2, "SAME": 3, "PUBLIC": 4, "BLOCKED": 5}
 
 
 def path(url):
@@ -131,8 +160,9 @@ def path(url):
 def report(rows, identities):
     lines = ["# AuthzDiff raporu", "",
              "Taban: HAR'daki kimlik (A). LEAK = A'nin isaretleyicisi diger kimligin cevabinda; "
-             "LIKELY = 2xx ve cevap A'ninkine cok benziyor; CHECK = 2xx ama farkli, elle bak; "
-             "BLOCKED = 2xx disi.", ""]
+             "LIKELY = 2xx, URL'de nesne kimligi var ve cevap A'ninkine cok benziyor; "
+             "CHECK = 2xx ama farkli, elle bak; SAME = benzer ama URL'de kimlik yok, kullanicinin "
+             "kendi verisi olabilir; PUBLIC = anonim de goruyor; BLOCKED = 2xx disi.", ""]
     dead = sum(not 200 <= row["base_status"] < 300 for row in rows)
     if dead:
         lines += [f"> **Uyari:** {dead} istekte A'nin tabani 2xx degil. HAR'daki oturum suresi "
