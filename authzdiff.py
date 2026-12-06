@@ -134,7 +134,8 @@ def gql_ids(op):
               for k, v in GQL_LITERAL_ARG.findall(query)]
     while stack:
         key, x = stack.pop()
-        if key and key.lower() in GQL_NOT_ID:
+        # secrets too: ids end up in --json, and a token variable is not an object ID
+        if key and (key.lower() in GQL_NOT_ID or is_secret_key(key)):
             continue
         if isinstance(x, dict):
             stack.extend(x.items())
@@ -161,7 +162,9 @@ def gql_parse(method, url, body, content_type=""):
     except ValueError:
         return None
     items = data if isinstance(data, list) else [data]
-    persisted = lambda x: "persistedQuery" in (_json_maybe(x.get("extensions")) or {})
+    def persisted(x):  # a REST body may carry "extensions": 101
+        ext = _json_maybe(x.get("extensions"))
+        return isinstance(ext, dict) and "persistedQuery" in ext
     if items and all(isinstance(x, dict) and (isinstance(x.get("query"), str) or persisted(x))
                      for x in items):
         return items
@@ -179,6 +182,8 @@ def gql_request(method, url, body, content_type=""):
             return {"skip": "persisted query (hash only, cannot tell if read-only)"}
         found = gql_op(op["query"], op.get("operationName"))
         if not found:
+            if method == "GET" and len(ops) == 1:
+                return None  # /search?query=laptop: a REST GET, not GraphQL
             return {"skip": "unparsed or ambiguous operation"}
         if found[0] != "query":  # mutation or subscription: never sent, the whole batch too
             return {"skip": found[0]}
@@ -187,8 +192,10 @@ def gql_request(method, url, body, content_type=""):
         labels.append(" ".join(filter(None, found)))
         ids += gql_ids(op)
     s = urlsplit(url)
-    key = json.dumps([[op.get("operationName") or op["query"], _json_maybe(op.get("variables"))]
-                      for op in ops], sort_keys=True, default=str)
+    # the query text too: same name, different inline literal (order(id: 1) vs order(id: 2))
+    key = json.dumps([[op.get("operationName"), " ".join(op["query"].split()),
+                       _json_maybe(op.get("variables"))] for op in ops],
+                     sort_keys=True, default=str)
     return {"label": ", ".join(labels), "ids": ids,
             "key": (method, s._replace(query="", fragment="").geturl(), key)}
 
@@ -354,19 +361,22 @@ MIN_MARKER_LEN = 6  # ponytail: strings only; short values and numbers collide b
 
 
 def json_strings(body):
-    """Leaf strings of a JSON body long enough to identify someone. Not JSON: empty set."""
+    """Leaf strings of a JSON body long enough to identify someone. Not JSON: empty set.
+    Values under credential-like keys are left out: a learned marker is printed in the
+    report, and a secret that leaks is EXPOSED (key name only) instead."""
     try:
-        stack = [json.loads(body)]
+        stack = [(None, json.loads(body))]
     except ValueError:
         return set()
     out = set()
     while stack:
-        x = stack.pop()
+        key, x = stack.pop()
         if isinstance(x, dict):
-            stack.extend(x.values())
+            stack.extend(x.items())
         elif isinstance(x, list):
-            stack.extend(x)
-        elif isinstance(x, str) and len(x) >= MIN_MARKER_LEN:
+            stack.extend((key, v) for v in x)
+        elif (isinstance(x, str) and len(x) >= MIN_MARKER_LEN
+              and not (key and is_secret_key(key))):
             out.add(x)
     return out
 
@@ -433,6 +443,13 @@ SENSITIVE_KEY = re.compile(r"^(pass(word|wd)?|.*_password|secret|.*_secret|api_?
                            r"access_?token|refresh_?token|auth_?token|ssn|cvv|card_?num(ber)?)$", re.I)
 
 
+def is_secret_key(key):
+    return bool(SENSITIVE_KEY.match(key)) or "token" in key.lower()
+
+
+MASKED = re.compile(r"[*•]|redact|hidden|masked|^x+$|^null$|^none$", re.I)
+
+
 def sensitive_fields(a_body, other_body):
     """Credential-like fields (password, api_key, secret...) that another identity receives
     with the very values A gets: excessive data exposure (OWASP API3), whatever the auth
@@ -442,8 +459,9 @@ def sensitive_fields(a_body, other_body):
     except (ValueError, RecursionError):
         return []
     return sorted({_leaf(p) for p, v in fo.items()
-                   if SENSITIVE_KEY.match(_leaf(p) or "") and v not in (None, "", [], {})
-                   and not (isinstance(v, str) and "*" in v)  # masked: ****1111
+                   if SENSITIVE_KEY.match(_leaf(p) or "")
+                   and isinstance(v, (str, int)) and not isinstance(v, bool) and v not in ("", 0)
+                   and not (isinstance(v, str) and MASKED.search(v))  # ****1111, [REDACTED]
                    and fa.get(p) == v})
 
 
@@ -473,8 +491,11 @@ def run(requests, config, opener, delay=1.0, threshold=0.9, learn=True, same=Tru
             if r.get("graphql") and verdict not in ("BLOCKED", "LEAK") and gql_denied(other[1]):
                 row["results"][name].update(verdict="BLOCKED", reason=GQL_DENIED_REASON)
         refine(row, identities, same)
+        # BLOCKED, not status: a GraphQL refusal is a 200 whose error body would make every
+        # string of A's look like A's own
         if (learn and 200 <= base[0] < 300 and not has_object_id(r["url"], _ids(r))
-                and any(200 <= s < 300 for s, _ in others.values())):
+                and not row.get("base_denied")
+                and any(v["verdict"] != "BLOCKED" for v in row["results"].values())):
             time.sleep(delay)
             again = send(opener, r["method"], r["url"], base_headers, r["body"])
             learned |= learn_markers(base, again, list(others.values()))
@@ -651,9 +672,10 @@ def peer_pass(rows, bodies, requests, peers, config, opener, delay, threshold, a
                             a_marks, p_marks) for k in diff[:MAX_SWAP_SLOTS]]
             for caller, owner, url, headers, o_own, c_own, om, cm in checks:
                 s = urlsplit(url)
-                if (caller, url) in seen or (danger and danger.search(s.path + "?" + s.query)):
+                if ((caller, p["method"], url) in seen
+                        or (danger and danger.search(s.path + "?" + s.query))):
                     continue
-                seen.add((caller, url))
+                seen.add((caller, p["method"], url))
                 x = fetch(p["method"], url, headers, p["body"])
                 v, so, sc, hits = judge_peer(x, o_own, c_own, om, cm, threshold, volatile)
                 if v == "LIKELY" and anon_sees:

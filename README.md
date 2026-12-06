@@ -245,6 +245,9 @@ endpoint that leaks passwords…) and checks that each gets the right verdict.
 - Object IDs are detected in the URL and in GraphQL variables (numbers, UUIDs, long tokens
   with digits). An IDOR whose ID sits in a JSON POST body, or uses a name instead of an ID,
   shows up as SAME. Markers and EXPOSED still catch it.
+- A learned value that the anonymous identity sees on an ID-less 2xx page is treated as public
+  and dropped. If that page is itself a no-auth leak of A's data (an admin list without an ID),
+  the row reads PUBLIC and later LEAKs of those values are missed. EXPOSED still fires on secrets.
 - PUBLIC and ANON need an identity with no credentials (`"anon": {}`) in the config.
 - With `--unsafe`, A's request is sent first. If it deletes or consumes the object, B's replay
   fails and a real IDOR reads as BLOCKED. Write-method testing is not this tool's strength.

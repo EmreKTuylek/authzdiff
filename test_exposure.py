@@ -64,9 +64,29 @@ def test_sensitive_fields():
     assert authzdiff.sensitive_fields("<html>", "<html>") == []
     masked = '{"cardNum": "************1111"}'
     assert authzdiff.sensitive_fields(masked, masked) == []
+    flags = '{"password": false, "api_key": "[REDACTED]", "secret": 0}'
+    assert authzdiff.sensitive_fields(flags, flags) == []
+
+
+def test_review_fixes():
+    # learned markers never include secrets: they would be printed in the report
+    body = '{"email": "alice@example.com", "access_token": "tok-abcdef-123", "password": "pw-alice-1"}'
+    assert authzdiff.json_strings(body) == {"alice@example.com"}
+    # REST bodies that look a bit like GraphQL: no crash, not dropped
+    assert authzdiff.gql_request("POST", "http://t/api", '{"extensions": 101}', "application/json") is None
+    assert authzdiff.gql_request("GET", "http://t/search?query=laptop42", None) is None
+    # same operation name, different inline ID: two requests, not one
+    k1 = authzdiff.gql_request("POST", "http://t/graphql", json.dumps({"operationName": "O", "query": "query O { order(id: 1) { id } }"}))
+    k2 = authzdiff.gql_request("POST", "http://t/graphql", json.dumps({"operationName": "O", "query": "query O { order(id: 2) { id } }"}))
+    assert k1["key"] != k2["key"]
+    # a token variable is not an object ID (ids go to --json); authorId still is
+    op = {"query": "query Q($t: String, $authorId: ID) { q }",
+          "variables": {"token": "abc123def456ghi789", "authorId": "12345"}}
+    assert authzdiff.gql_ids(op) == ["12345"]
 
 
 if __name__ == "__main__":
     test_sensitive_fields()
+    test_review_fixes()
     test_public_directory_is_not_a_leak_but_exposed_passwords_are()
     print("OK")
