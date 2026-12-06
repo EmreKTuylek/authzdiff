@@ -15,7 +15,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 # Only GET by default: it changes nothing and has a body to compare. HEAD and OPTIONS
 # (CORS preflight) return empty 2xx bodies for anyone and would all read as LIKELY,
@@ -78,7 +78,150 @@ def merge_headers(har_headers):
     return out
 
 
-def load_requests(har_path, scope, unsafe=False, subdomains=False, exclude=DANGEROUS):
+# --- GraphQL: read-only replay of `query` operations ----------------------------------------
+# Comments and string literals, so a "mutation" inside a string or a comment does not count.
+GQL_NOISE = re.compile(r'"""[\s\S]*?"""|"(?:[^"\\\n]|\\.)*"|#[^\n]*')
+GQL_LITERAL_ARG = re.compile(r'(\w+)\s*:\s*("(?:[^"\\\n]|\\.)*"|-?\d+)')
+GQL_DENIED_REASON = "GraphQL errors, no data"
+GQL_INTROSPECTION = re.compile(r"\b__(schema|type)\b")
+# ponytail: pagination arguments are numbers too; skipped so `posts(first: 10)` is not an ID
+GQL_NOT_ID = {"first", "last", "limit", "offset", "page", "size", "count", "take", "skip",
+              "perpage", "pagesize"}
+
+
+def gql_operations(query):
+    """[(type, name)] of each top-level definition. Shorthand `{ ... }` is ("query", None)."""
+    text, depth, head, ops = GQL_NOISE.sub(" ", query), 0, "", []
+    for c in text:
+        if c == "{" and depth == 0:
+            m = re.match(r"\s*(\w*)\s*(\w*)", head)
+            ops.append((m[1] or "query", m[2] or None))
+            head = ""
+        if c in "{(":
+            depth += 1
+        elif c in "})":
+            depth -= 1
+        elif depth == 0:
+            head += c
+    return ops
+
+
+def gql_op(query, operation_name=None):
+    """(type, name) of the operation the server would run, or None if unclear (then skip)."""
+    ops = [o for o in gql_operations(query) if o[0] != "fragment"]
+    if operation_name:
+        ops = [o for o in ops if o[1] == operation_name]
+    elif len(ops) > 1:
+        return None  # several operations, no operationName: the server rejects it anyway
+    return ops[0] if len(ops) == 1 else None
+
+
+def _json_maybe(value):
+    """GET params and some clients send variables/extensions as a JSON string."""
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except ValueError:
+            return None
+    return value
+
+
+def gql_ids(op):
+    """Values in variables and inline literal arguments that look like object IDs."""
+    out, stack = [], [(None, _json_maybe(op.get("variables")))]
+    query = GQL_NOISE.sub(lambda m: m[0] if m[0].startswith('"') else " ", op["query"])
+    stack += [(k, _json_maybe(v) if v.startswith('"') else int(v))
+              for k, v in GQL_LITERAL_ARG.findall(query)]
+    while stack:
+        key, x = stack.pop()
+        if key and key.lower() in GQL_NOT_ID:
+            continue
+        if isinstance(x, dict):
+            stack.extend(x.items())
+        elif isinstance(x, list):
+            stack.extend((key, v) for v in x)
+        elif isinstance(x, (str, int)) and not isinstance(x, bool) and _is_id(str(x)):
+            out.append(str(x))
+    return out
+
+
+def gql_parse(method, url, body, content_type=""):
+    """The GraphQL operations a request carries (a list, batches included), or None."""
+    if method == "GET":
+        q = {k: v[0] for k, v in parse_qs(urlsplit(url).query).items()}
+        if "query" not in q and "persistedQuery" not in q.get("extensions", ""):
+            return None
+        return [q]
+    if method != "POST" or not body:
+        return None
+    if "application/graphql" in content_type.lower():
+        return [{"query": body}]
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return None
+    items = data if isinstance(data, list) else [data]
+    persisted = lambda x: "persistedQuery" in (_json_maybe(x.get("extensions")) or {})
+    if items and all(isinstance(x, dict) and (isinstance(x.get("query"), str) or persisted(x))
+                     for x in items):
+        return items
+    return None
+
+
+def gql_request(method, url, body, content_type=""):
+    """None if not GraphQL. Else {"skip": reason} or {"label", "ids", "key"} for a replay."""
+    ops = gql_parse(method, url, body, content_type)
+    if ops is None:
+        return None
+    labels, ids = [], []
+    for op in ops:
+        if not isinstance(op.get("query"), str):
+            return {"skip": "persisted query (hash only, cannot tell if read-only)"}
+        found = gql_op(op["query"], op.get("operationName"))
+        if not found:
+            return {"skip": "unparsed or ambiguous operation"}
+        if found[0] != "query":  # mutation or subscription: never sent, the whole batch too
+            return {"skip": found[0]}
+        if GQL_INTROSPECTION.search(GQL_NOISE.sub(" ", op["query"])):
+            return {"skip": "introspection"}
+        labels.append(" ".join(filter(None, found)))
+        ids += gql_ids(op)
+    s = urlsplit(url)
+    key = json.dumps([[op.get("operationName") or op["query"], _json_maybe(op.get("variables"))]
+                      for op in ops], sort_keys=True, default=str)
+    return {"label": ", ".join(labels), "ids": ids,
+            "key": (method, s._replace(query="", fragment="").geturl(), key)}
+
+
+def gql_denied(body):
+    """GraphQL refuses with HTTP 200: an `errors` array and no data (null, {} or all-null)."""
+    try:
+        doc = json.loads(body)
+    except ValueError:
+        return False
+    docs = doc if isinstance(doc, list) else [doc]
+
+    def denied(d):
+        data = d.get("data") if isinstance(d, dict) else None
+        return (isinstance(d, dict) and bool(d.get("errors"))
+                and (not data or isinstance(data, dict) and all(v is None for v in data.values())))
+    return bool(docs) and all(denied(d) for d in docs)
+
+
+def _ids(row):
+    return (row.get("graphql") or {}).get("ids", ())
+
+
+def label(row):
+    """`/graphql (query getUser)` for GraphQL rows (the GET query string is noise), else path."""
+    gql = row.get("graphql")
+    if not gql:
+        return path(row["url"])
+    return urlsplit(row["url"]).path.replace("|", "\\|") + f" ({gql['label']})"
+
+
+def load_requests(har_path, scope, unsafe=False, subdomains=False, exclude=DANGEROUS,
+                  graphql=True, skipped=None):
     with open(har_path, encoding="utf-8-sig") as f:  # -sig: some exporters write a BOM
         entries = json.load(f)["log"]["entries"]
     danger = re.compile(exclude, re.I) if exclude else None
@@ -87,17 +230,27 @@ def load_requests(har_path, scope, unsafe=False, subdomains=False, exclude=DANGE
         r = e["request"]
         method, url = r["method"].upper(), r["url"]
         if (not in_scope(url, scope, subdomains) or method in NEVER_METHODS
-                or (method not in SAFE_METHODS and not unsafe) or is_static(e) or is_cache_hit(e)):
+                or is_static(e) or is_cache_hit(e)):
+            continue
+        body = (r.get("postData") or {}).get("text")
+        ctype = (r.get("postData") or {}).get("mimeType") or next(
+            (h["value"] for h in r.get("headers", []) if h["name"].lower() == "content-type"), "")
+        gql = gql_request(method, url, body, ctype) if graphql else None
+        if gql and "skip" in gql:  # never sent, not even with --unsafe
+            if skipped is not None:
+                skipped[gql["skip"]] = skipped.get(gql["skip"], 0) + 1
+            continue
+        if method not in SAFE_METHODS and not unsafe and not gql:
             continue
         s = urlsplit(url)
         if danger and danger.search(s.path + "?" + s.query):
             continue
-        body = (r.get("postData") or {}).get("text")
-        if (method, url, body) in seen:
+        key = gql.pop("key") if gql else (method, url, body)
+        if key in seen:
             continue
-        seen.add((method, url, body))
+        seen.add(key)
         out.append({"method": method, "url": url, "headers": merge_headers(r.get("headers", [])),
-                    "body": body})
+                    "body": body, **({"graphql": gql} if gql else {})})
     return out
 
 
@@ -170,14 +323,14 @@ def _is_id(token):
                 and all(c.isalnum() or c in "-_=+/" for c in stem)))  # UUID, hash, base64
 
 
-def has_object_id(url):
-    """True if the path or query carries something that looks like an object ID.
+def has_object_id(url, extra=()):
+    """True if the path or query (or `extra`, GraphQL variables) carries an object ID.
 
-    ponytail: heuristic on the URL only; IDs in a POST/GraphQL body are not seen.
+    ponytail: heuristic; IDs in a plain (non-GraphQL) POST body are not seen.
     """
     s = urlsplit(url)
     values = [v.split("=", 1)[-1] for v in s.query.split("&") if v]
-    return any(_is_id(t) for t in s.path.split("/") + values)
+    return bool(extra) or any(_is_id(t) for t in s.path.split("/") + values)
 
 
 def refine(row, identities, same=True):
@@ -185,7 +338,7 @@ def refine(row, identities, same=True):
     (an IDOR with no auth at all). No object ID in the URL: SAME, each user's own data.
     same=False keeps those as LIKELY, for admin-vs-user (BFLA) runs."""
     res = row["results"]
-    has_id = has_object_id(row["url"])
+    has_id = has_object_id(row["url"], _ids(row))
     anon = {n for n in res if not identities[n]}
     if any(res[n]["verdict"] == "LIKELY" for n in anon):
         for n, r in res.items():
@@ -237,7 +390,10 @@ def run(requests, config, opener, delay=1.0, threshold=0.9, learn=True, same=Tru
     for i, r in enumerate(requests):
         base_headers = {**r["headers"], **extra}
         base = send(opener, r["method"], r["url"], base_headers, r["body"])
-        row = {"method": r["method"], "url": r["url"], "base_status": base[0], "results": {}}
+        row = {"method": r["method"], "url": r["url"], "base_status": base[0], "results": {},
+               **({"graphql": r["graphql"]} if r.get("graphql") else {})}
+        if r.get("graphql") and gql_denied(base[1]):
+            row["base_denied"] = True  # A's own replay refused: the HAR session may be dead
         others = {}
         for name, identity in identities.items():
             time.sleep(delay)
@@ -246,8 +402,10 @@ def run(requests, config, opener, delay=1.0, threshold=0.9, learn=True, same=Tru
             verdict, sim, leaked = judge(base, other, markers, threshold)
             row["results"][name] = {"status": other[0], "verdict": verdict,
                                     "similarity": round(sim, 2), "leaked": leaked}
+            if r.get("graphql") and verdict not in ("BLOCKED", "LEAK") and gql_denied(other[1]):
+                row["results"][name].update(verdict="BLOCKED", reason=GQL_DENIED_REASON)
         refine(row, identities, same)
-        if (learn and 200 <= base[0] < 300 and not has_object_id(r["url"])
+        if (learn and 200 <= base[0] < 300 and not has_object_id(r["url"], _ids(r))
                 and any(200 <= s < 300 for s, _ in others.values())):
             time.sleep(delay)
             again = send(opener, r["method"], r["url"], base_headers, r["body"])
@@ -297,7 +455,7 @@ def report(rows, identities):
              "LIKELY = 2xx, object ID in the URL, body very similar to A's; "
              "CHECK = 2xx but different, look by hand; SAME = similar but no ID in the URL, "
              "probably the user's own data; PUBLIC = anonymous sees it too; BLOCKED = non-2xx.", ""]
-    dead = sum(not 200 <= row["base_status"] < 300 for row in rows)
+    dead = sum(not 200 <= row["base_status"] < 300 or "base_denied" in row for row in rows)
     if dead:
         lines += [f"> **Warning:** A's own replay is not 2xx on {dead} request(s). The HAR "
                   "session may have expired; BLOCKED on those rows proves nothing.", ""]
@@ -309,16 +467,51 @@ def report(rows, identities):
         lines.append("None.")
     for _, name, row, res in findings:
         extra = f", leaked: {', '.join(res['leaked'])}" if res["leaked"] else ""
-        lines.append(f"- **{res['verdict']}** `{row['method']} {path(row['url'])}` "
+        lines.append(f"- **{res['verdict']}** `{row['method']} {label(row)}` "
                      f"as {name}: {res['status']} (similarity {res['similarity']}{extra})")
     lines += ["", "## All requests", "",
               "| # | Request | A | " + " | ".join(identities) + " |",
               "| --- | --- | --- | " + " | ".join("---" for _ in identities) + " |"]
     for i, row in enumerate(rows, 1):
-        cells = [f"{row['results'][n]['verdict']} {row['results'][n]['status']}" for n in identities]
-        lines.append(f"| {i} | `{row['method']} {path(row['url'])}` | {row['base_status']} | "
+        cells = [f"{row['results'][n]['verdict']} {row['results'][n]['status']}"
+                 + (f" ({row['results'][n]['reason']})" if row['results'][n].get("reason") else "")
+                 for n in identities]
+        lines.append(f"| {i} | `{row['method']} {label(row)}` | {row['base_status']} | "
                      + " | ".join(cells) + " |")
     return "\n".join(lines) + "\n"
+
+
+RULE_TEXT = {
+    "LEAK": "A marker of A's appears in another identity's response",
+    "ANON": "The anonymous identity gets A's response on a request with an object ID",
+    "LIKELY": "2xx, object ID in the request, body very similar to A's",
+}
+
+
+def sarif(rows):
+    """SARIF 2.1.0 log of the findings (LEAK, ANON, LIKELY) for code-scanning dashboards."""
+    results = []
+    for row in rows:
+        for name, res in row["results"].items():
+            v = res["verdict"]
+            if v not in FINDINGS:
+                continue
+            extra = f", leaked: {', '.join(res['leaked'])}" if res["leaked"] else ""
+            results.append({
+                "ruleId": v, "ruleIndex": FINDINGS.index(v),
+                "level": "error" if v == "LEAK" else "warning",
+                "message": {"text": f"{v}: {row['method']} {label(row)} as {name}: "
+                                    f"{res['status']} (similarity {res['similarity']}{extra}). "
+                                    f"{RULE_TEXT[v]}."},
+                "locations": [{"physicalLocation": {
+                    "artifactLocation": {"uri": mask_url(row["url"])}}}],
+            })
+    rules = [{"id": v, "name": v.title(), "shortDescription": {"text": RULE_TEXT[v]},
+              "defaultConfiguration": {"level": "error" if v == "LEAK" else "warning"}}
+             for v in FINDINGS]
+    return {"$schema": "https://json.schemastore.org/sarif-2.1.0.json", "version": "2.1.0",
+            "runs": [{"tool": {"driver": {"name": "AuthzDiff", "rules": rules}},
+                      "results": results}]}
 
 
 def main(argv=None):
@@ -336,6 +529,10 @@ def main(argv=None):
                    help="keep LIKELY on ID-less URLs (admin vs user / BFLA runs)")
     p.add_argument("-o", "--out", default="authzdiff-report.md")
     p.add_argument("--json", help="also write the raw results as JSON to this path")
+    p.add_argument("--sarif", help="also write the findings as SARIF 2.1.0 to this path")
+    p.add_argument("--no-graphql", action="store_true",
+                   help="treat GraphQL like any other request: no POST query replay, "
+                        "no mutation/introspection filter")
     p.add_argument("--no-learn", action="store_true",
                    help="do not learn A's markers from ID-less endpoints")
     p.add_argument("--delay", type=float, default=1.0, help="seconds between requests")
@@ -348,8 +545,13 @@ def main(argv=None):
 
     with open(a.config, encoding="utf-8") as f:
         config = json.load(f)
-    reqs = load_requests(a.har, a.scope, a.unsafe, a.subdomains, a.exclude)
+    skipped = {}
+    reqs = load_requests(a.har, a.scope, a.unsafe, a.subdomains, a.exclude,
+                         graphql=not a.no_graphql, skipped=skipped)
     print(f"{len(reqs)} in-scope requests, {len(config['identities'])} identities", file=sys.stderr)
+    if skipped:
+        print("GraphQL skipped: " + ", ".join(f"{n} {k}" for k, n in sorted(skipped.items())),
+              file=sys.stderr)
     strip = {s.lower() for s in config.get("strip", DEFAULT_STRIP)}
     if reqs and not any(strip & {k.lower() for k in r["headers"]} for r in reqs):
         print("warning: no request in the HAR carries a credential header. Chrome's default "
@@ -357,7 +559,8 @@ def main(argv=None):
               "DevTools settings, then use 'Export HAR (with sensitive data)'.", file=sys.stderr)
     if a.dry_run:
         for r in reqs:
-            print(f"{r['method']} {mask_url(r['url'])}")
+            print(f"{r['method']} {mask_url(r['url'])}"
+                  + (f" ({r['graphql']['label']})" if r.get("graphql") else ""))
         return 0
     rows = run(reqs, config, make_opener(a.proxy, a.insecure), a.delay, a.threshold,
                learn=not a.no_learn, same=not a.no_same)
@@ -366,6 +569,9 @@ def main(argv=None):
     if a.json:
         with open(a.json, "w", encoding="utf-8") as f:
             json.dump([{**row, "url": mask_url(row["url"])} for row in rows], f, indent=2)
+    if a.sarif:
+        with open(a.sarif, "w", encoding="utf-8") as f:
+            json.dump(sarif(rows), f, indent=2)
     hits = sum(r["verdict"] in FINDINGS for row in rows for r in row["results"].values())
     print(f"report: {a.out}, findings: {hits}", file=sys.stderr)
     return 1 if hits else 0
