@@ -11,6 +11,8 @@ DOC = {"id": 1, "owner": "alice@example.com", "title": "A'nin gizli belgesi"}
 
 
 class FakeAPI(BaseHTTPRequestHandler):
+    calls = 0
+
     def log_message(self, *args):
         pass
 
@@ -29,6 +31,10 @@ class FakeAPI(BaseHTTPRequestHandler):
             return self._reply(200, '{"version": "1.0"}')
         if user is None:
             return self._reply(302, location="/login")
+        if self.path == "/api/me":  # session-scoped profile with a per-call nonce
+            FakeAPI.calls += 1
+            email = "alice@example.com" if user == "a" else "bob@example.com"
+            return self._reply(200, json.dumps({"email": email, "nonce": f"n-{FakeAPI.calls:06d}"}))
         if self.path == "/api/me/cart":  # session-scoped: each user gets their own (empty) cart
             return self._reply(200, '{"items": []}')
         if self.path == "/api/docs/1":  # IDOR: any logged-in user reads A's doc
@@ -90,12 +96,43 @@ def test_end_to_end():
         cfg_path, out = os.path.join(tmp, "config.json"), os.path.join(tmp, "r.md")
         with open(cfg_path, "w", encoding="utf-8") as f:
             json.dump(config, f)
-        code = authzdiff.main([har_path, "-c", cfg_path, "-s", "127.0.0.1", "--delay", "0", "-o", out])
+        js = os.path.join(tmp, "r.json")
+        code = authzdiff.main([har_path, "-c", cfg_path, "-s", "127.0.0.1", "--delay", "0",
+                               "-o", out, "--json", js])
         assert code == 1
+        with open(js, encoding="utf-8") as f:
+            assert json.load(f)[0]["results"]["B"]["verdict"] == "LEAK"
         with open(out, encoding="utf-8") as f:
             assert "## Findings" in f.read()
     finally:
         server.shutdown()
+
+
+def test_learned_markers():
+    """No markers in the config: A's email is learned from /api/me and turns the IDOR into LEAK."""
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeAPI)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    reqs = [{"method": "GET", "url": base + p, "headers": {"Cookie": "session=a"}, "body": None}
+            for p in ("/api/me", "/api/docs/1")]
+    config = {"identities": {"B": {"Cookie": "session=b"}, "anon": {}}}
+    try:
+        rows = authzdiff.run(reqs, config, authzdiff.make_opener(), delay=0)
+        me, doc = rows[0]["results"]["B"], rows[1]["results"]["B"]
+        assert me["verdict"] in ("SAME", "CHECK"), me  # B sees its own profile, never a finding
+        assert doc["verdict"] == "LEAK" and doc["leaked"] == ["alice@example.com"], doc
+        rows = authzdiff.run(reqs, config, authzdiff.make_opener(), delay=0, learn=False)
+        assert rows[1]["results"]["B"]["verdict"] == "LIKELY"
+    finally:
+        server.shutdown()
+
+
+def test_learn_markers_skips_nonces_and_shared_values():
+    a1 = '{"email": "alice@example.com", "nonce": "n-000001", "plan": "premium"}'
+    a2 = '{"email": "alice@example.com", "nonce": "n-000002", "plan": "premium"}'
+    b = '{"email": "bob@example.com", "nonce": "n-000003", "plan": "premium"}'
+    assert authzdiff.learn_markers((200, a1), (200, a2), [(200, b)]) == {"alice@example.com"}
+    assert authzdiff.json_strings("<html>not json</html>") == set()
 
 
 def test_swap_identity_is_case_insensitive():
@@ -130,5 +167,7 @@ if __name__ == "__main__":
     test_swap_identity_is_case_insensitive()
     test_has_object_id()
     test_report_warns_on_dead_baseline_and_escapes_pipes()
+    test_learn_markers_skips_nonces_and_shared_values()
+    test_learned_markers()
     test_end_to_end()
     print("OK")

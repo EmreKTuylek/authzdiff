@@ -135,26 +135,75 @@ def refine(row, identities):
                 r["verdict"] = "SAME"
 
 
-def run(requests, config, opener, delay=1.0, threshold=0.9):
+MIN_MARKER_LEN = 6  # ponytail: strings only; short values and numbers collide by chance
+
+
+def json_strings(body):
+    """Leaf strings of a JSON body long enough to identify someone. Not JSON: empty set."""
+    try:
+        stack = [json.loads(body)]
+    except ValueError:
+        return set()
+    out = set()
+    while stack:
+        x = stack.pop()
+        if isinstance(x, dict):
+            stack.extend(x.values())
+        elif isinstance(x, list):
+            stack.extend(x)
+        elif isinstance(x, str) and len(x) >= MIN_MARKER_LEN:
+            out.add(x)
+    return out
+
+
+def learn_markers(base, base_again, others):
+    """Values that belong to A, read off a session-scoped endpoint (/me, /whoami).
+
+    Every identity gets its own data there, so a string that is in A's response twice
+    (stable, not a timestamp or nonce) and in nobody else's response is A's own.
+    """
+    stable = json_strings(base[1]) & json_strings(base_again[1])
+    return {s for s in stable if not any(s in body for _, body in others)}
+
+
+def run(requests, config, opener, delay=1.0, threshold=0.9, learn=True):
     strip = config.get("strip", ["Cookie", "Authorization"])
     extra = config.get("extra_headers", {})
     markers = config.get("markers", [])
-    rows = []
+    identities = config["identities"]
+    rows, bodies, learned = [], [], set()
     for i, r in enumerate(requests):
         base_headers = {**r["headers"], **extra}
         base = send(opener, r["method"], r["url"], base_headers, r["body"])
         row = {"method": r["method"], "url": r["url"], "base_status": base[0], "results": {}}
-        for name, identity in config["identities"].items():
+        others = {}
+        for name, identity in identities.items():
             time.sleep(delay)
-            other = send(opener, r["method"], r["url"],
-                         swap_identity(base_headers, strip, identity), r["body"])
+            other = others[name] = send(opener, r["method"], r["url"],
+                                        swap_identity(base_headers, strip, identity), r["body"])
             verdict, sim, leaked = judge(base, other, markers, threshold)
             row["results"][name] = {"status": other[0], "verdict": verdict,
                                     "similarity": round(sim, 2), "leaked": leaked}
-        refine(row, config["identities"])
+        refine(row, identities)
+        if (learn and 200 <= base[0] < 300 and not has_object_id(r["url"])
+                and any(200 <= s < 300 for s, _ in others.values())):
+            time.sleep(delay)
+            again = send(opener, r["method"], r["url"], base_headers, r["body"])
+            learned |= learn_markers(base, again, list(others.values()))
         rows.append(row)
+        bodies.append((base[1], others))
         if i < len(requests) - 1:
             time.sleep(delay)
+
+    # second pass: A's learned values showing up in someone else's response
+    anon = [n for n, ident in identities.items() if not ident]
+    for row, (b_body, others) in zip(rows, bodies):
+        for name, res in row["results"].items():
+            body = others[name][1]
+            hits = sorted(m for m in learned if m in body and m in b_body
+                          and not any(m in others[a][1] for a in anon))  # anon sees it: public
+            if hits and res["verdict"] not in ("BLOCKED", "LEAK"):
+                res["verdict"], res["leaked"] = "LEAK", hits
     return rows
 
 
@@ -202,6 +251,9 @@ def main(argv=None):
     p.add_argument("-c", "--config", required=True, help="identities JSON (keep it out of git)")
     p.add_argument("-s", "--scope", required=True, help="target host; subdomains included")
     p.add_argument("-o", "--out", default="authzdiff-report.md")
+    p.add_argument("--json", help="also write the raw results as JSON to this path")
+    p.add_argument("--no-learn", action="store_true",
+                   help="do not learn A's markers from ID-less endpoints")
     p.add_argument("--delay", type=float, default=1.0, help="seconds between requests")
     p.add_argument("--threshold", type=float, default=0.9, help="similarity for LIKELY")
     p.add_argument("--unsafe", action="store_true",
@@ -214,9 +266,13 @@ def main(argv=None):
         config = json.load(f)
     reqs = load_requests(a.har, a.scope, a.unsafe)
     print(f"{len(reqs)} in-scope requests, {len(config['identities'])} identities", file=sys.stderr)
-    rows = run(reqs, config, make_opener(a.proxy, a.insecure), a.delay, a.threshold)
+    rows = run(reqs, config, make_opener(a.proxy, a.insecure), a.delay, a.threshold,
+               learn=not a.no_learn)
     with open(a.out, "w", encoding="utf-8") as f:
         f.write(report(rows, list(config["identities"])))
+    if a.json:
+        with open(a.json, "w", encoding="utf-8") as f:
+            json.dump(rows, f, indent=2)
     hits = sum(r["verdict"] in ("LEAK", "LIKELY") for row in rows for r in row["results"].values())
     print(f"report: {a.out}, findings: {hits}", file=sys.stderr)
     return 1 if hits else 0
