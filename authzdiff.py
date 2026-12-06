@@ -295,7 +295,7 @@ def swap_identity(headers, strip, identity):
     return out
 
 
-def judge(base, other, markers, threshold):
+def judge(base, other, markers, threshold, volatile=()):
     """Return (verdict, similarity, leaked markers) for one replay against the baseline."""
     (b_status, b_body), (o_status, o_body) = base, other
     same_redirect = 300 <= o_status < 400 and o_status == b_status and o_body == b_body
@@ -304,7 +304,7 @@ def judge(base, other, markers, threshold):
     base_ok = 200 <= b_status < 300 or same_redirect
     # With a dead baseline, A's marker in the other response is still A's data.
     leaked = [m for m in markers if m in o_body and (m in b_body or not base_ok)]
-    sim = difflib.SequenceMatcher(None, b_body[:MAX_DIFF_CHARS], o_body[:MAX_DIFF_CHARS]).ratio()
+    sim = similarity(b_body, o_body, volatile)[0]
     if leaked:
         return "LEAK", sim, leaked
     if not base_ok:
@@ -381,12 +381,61 @@ def learn_markers(base, base_again, others):
     return {s for s in stable if not any(s in body for _, body in others)}
 
 
-def run(requests, config, opener, delay=1.0, threshold=0.9, learn=True, same=True):
+# --- structural JSON comparison -------------------------------------------------------------
+
+def flatten(x, path=()):
+    """JSON value -> {path: leaf}. Empty containers are leaves, so {"items": []} has one path."""
+    if isinstance(x, dict) and x:
+        items = x.items()
+    elif isinstance(x, list) and x:
+        items = enumerate(x)
+    else:
+        return {path: x}
+    out = {}
+    for k, v in items:
+        out.update(flatten(v, path + (k,)))
+    return out
+
+
+def _leaf(path):
+    """Last key name on a path ("nonce" for ("data", 0, "nonce")); list indices are skipped."""
+    return next((k for k in reversed(path) if isinstance(k, str)), None)
+
+
+def similarity(a, b, volatile=()):
+    """(score, details). Both JSON: key-set Jaccard x share of equal values on the shared
+    paths, values under a `volatile` key name ignored. Same template with someone else's data
+    scores low, same data with a new timestamp scores high. Otherwise difflib on the text."""
+    try:
+        fa, fb = flatten(json.loads(a)), flatten(json.loads(b))
+    except (ValueError, RecursionError):
+        ratio = difflib.SequenceMatcher(None, a[:MAX_DIFF_CHARS], b[:MAX_DIFF_CHARS]).ratio()
+        return ratio, {"comparator": "text"}
+    ka, kb = set(fa), set(fb)
+    keys = len(ka & kb) / len(ka | kb)  # never 0/0: flatten always returns one path at least
+    common = [p for p in ka & kb if _leaf(p) not in volatile]
+    # type check: 1 == True and 1 == 1.0 in Python, not in the API
+    values = (sum(fa[p] == fb[p] and type(fa[p]) is type(fb[p]) for p in common) / len(common)
+              if common else 1.0)
+    return keys * values, {"comparator": "json", "keys": round(keys, 2), "values": round(values, 2)}
+
+
+def volatile_keys(a, a_again):
+    """Key names whose value changed between two replays of A's own request (nonce, time)."""
+    try:
+        fa, fb = flatten(json.loads(a)), flatten(json.loads(a_again))
+    except (ValueError, RecursionError):
+        return set()
+    return {_leaf(p) for p in set(fa) & set(fb) if fa[p] != fb[p]} - {None}
+
+
+def run(requests, config, opener, delay=1.0, threshold=0.9, learn=True, same=True,
+        peers=None, exclude=DANGEROUS):
     strip = config.get("strip", DEFAULT_STRIP)
     extra = config.get("extra_headers", {})
     markers = config.get("markers", [])
     identities = config["identities"]
-    rows, bodies, learned = [], [], set()
+    rows, bodies, learned, volatile = [], [], set(), set()
     for i, r in enumerate(requests):
         base_headers = {**r["headers"], **extra}
         base = send(opener, r["method"], r["url"], base_headers, r["body"])
@@ -399,9 +448,10 @@ def run(requests, config, opener, delay=1.0, threshold=0.9, learn=True, same=Tru
             time.sleep(delay)
             other = others[name] = send(opener, r["method"], r["url"],
                                         swap_identity(base_headers, strip, identity), r["body"])
-            verdict, sim, leaked = judge(base, other, markers, threshold)
+            verdict, sim, leaked = judge(base, other, markers, threshold, volatile)
             row["results"][name] = {"status": other[0], "verdict": verdict,
-                                    "similarity": round(sim, 2), "leaked": leaked}
+                                    "similarity": round(sim, 2), "leaked": leaked,
+                                    "compare": similarity(base[1], other[1], volatile)[1]}
             if r.get("graphql") and verdict not in ("BLOCKED", "LEAK") and gql_denied(other[1]):
                 row["results"][name].update(verdict="BLOCKED", reason=GQL_DENIED_REASON)
         refine(row, identities, same)
@@ -410,6 +460,7 @@ def run(requests, config, opener, delay=1.0, threshold=0.9, learn=True, same=Tru
             time.sleep(delay)
             again = send(opener, r["method"], r["url"], base_headers, r["body"])
             learned |= learn_markers(base, again, list(others.values()))
+            volatile |= volatile_keys(base[1], again[1])
         rows.append(row)
         bodies.append((base[1], others))
         if i < len(requests) - 1:
@@ -423,7 +474,164 @@ def run(requests, config, opener, delay=1.0, threshold=0.9, learn=True, same=Tru
             hits = sorted(m for m in learned if m in body and m in b_body)
             if hits and res["verdict"] not in ("BLOCKED", "LEAK"):
                 res["verdict"], res["leaked"] = "LEAK", hits
+    if peers:
+        rows += peer_pass(rows, bodies, requests, peers, config, opener, delay, threshold,
+                          list(markers) + sorted(learned), volatile, same, exclude)
     return rows
+
+
+# --- peer HAR: B's own capture of the same app ----------------------------------------------
+
+MAX_SWAP_SLOTS = 3  # ponytail: at most 3 single-ID swaps per pair; nested routes rarely go deeper
+
+
+def route_key(method, url):
+    """Route shape: method, path and query with object IDs replaced, so A's /orders/101 pairs
+    with B's /orders/202."""
+    s = urlsplit(url)
+    path = "/".join("{id}" if _is_id(t) else t for t in s.path.split("/"))
+    query = sorted(k + eq + ("{id}" if eq and _is_id(v) else v)
+                   for k, eq, v in (p.partition("=") for p in s.query.split("&") if p))
+    return method, path, "&".join(query)
+
+
+def id_values(url):
+    """Object IDs in a URL by position: path segment index, or "?key" for a query value."""
+    s = urlsplit(url)
+    ids = {i: t for i, t in enumerate(s.path.split("/")) if _is_id(t)}
+    for p in s.query.split("&"):
+        k, eq, v = p.partition("=")
+        if eq and _is_id(v):
+            ids["?" + k] = v
+    return ids
+
+
+def with_ids(url, ids):
+    """url with the IDs at the given positions (keys as in id_values) replaced."""
+    s = urlsplit(url)
+    segs = s.path.split("/")
+    for k, v in ids.items():
+        if isinstance(k, int):
+            segs[k] = v
+    query = []
+    for p in s.query.split("&") if s.query else []:
+        k, eq, v = p.partition("=")
+        query.append(k + "=" + ids["?" + k] if eq and "?" + k in ids else p)
+    return s._replace(path="/".join(segs), query="&".join(query)).geturl()
+
+
+def judge_peer(x, owner, caller, owner_marks, caller_marks, threshold, volatile=()):
+    """Judge x, a caller's response on an object of owner's, when both their own responses on
+    the route are known. Returns (verdict, similarity to owner's, to caller's own, hits).
+    LIKELY: like the owner's and unlike the caller's. SAME: like the caller's own, or carries
+    the caller's markers. CHECK: undecided, e.g. both own responses look the same."""
+    if not 200 <= x[0] < 300:
+        return "BLOCKED", 0.0, 0.0, []
+    so = similarity(owner[1], x[1], volatile)[0] if 200 <= owner[0] < 300 else 0.0
+    sc = similarity(caller[1], x[1], volatile)[0] if 200 <= caller[0] < 300 else 0.0
+    hits = [m for m in owner_marks if m in x[1] and m in owner[1]]
+    if hits:
+        return "LEAK", so, sc, hits
+    if so >= threshold > sc:
+        return "LIKELY", so, sc, []
+    if (sc >= threshold > so) or (so < threshold and any(m in x[1] for m in caller_marks)):
+        return "SAME", so, sc, []
+    return "CHECK", so, sc, []
+
+
+def _key(method, url, headers, body):
+    return method, url, tuple(sorted(headers.items())), body
+
+
+def peer_pass(rows, bodies, requests, peers, config, opener, delay, threshold, a_marks,
+              volatile, same=True, exclude=DANGEROUS):
+    """Use each peer's own HAR. A's and the peer's requests are paired by route_key; routes
+    only one side visited are skipped. Per pair:
+
+    - control: the peer's own request with the peer's config credentials, its real baseline.
+      A replay like the peer's own and unlike A's is measured SAME; like A's and unlike the
+      peer's own is LIKELY even without an ID in the URL (basis "peer").
+    - swap, only when the paired URLs differ in object IDs and both baselines are 2xx: A's
+      credentials on the peer's URL, and with 2+ differing ID slots the peer's URL with one of
+      A's IDs at a time (catches a parent ID that is checked while the child ID is not).
+
+    The peer's markers are strings in its control responses that never occur in A's; they only
+    sharpen SAME. Returns the swap rows ("via": "swap"). Every send waits `delay`, identical
+    requests are sent once, and swapped URLs go through the `exclude` filter again."""
+    strip, extra = config.get("strip", DEFAULT_STRIP), config.get("extra_headers", {})
+    identities = config["identities"]
+    danger = re.compile(exclude, re.I) if exclude else None
+    cache, swaps, seen = {}, [], set()
+
+    def fetch(method, url, headers, body):
+        k = _key(method, url, headers, body)
+        if k not in cache:
+            time.sleep(delay)
+            cache[k] = send(opener, method, url, headers, body)
+        return cache[k]
+
+    for name, preqs in peers.items():
+        by_route = {}
+        # ponytail: GraphQL rows share one URL, so route pairing would match unrelated queries;
+        # they are left out until pairing by operation name is worth it.
+        for p in preqs:
+            if not p.get("graphql"):
+                by_route.setdefault(route_key(p["method"], p["url"]), p)
+        pairs = []
+        for r, row, (b_body, others) in zip(requests, rows, bodies):
+            p = None if r.get("graphql") else by_route.get(route_key(r["method"], r["url"]))
+            if not p or name not in others:
+                continue
+            a_h = {**r["headers"], **extra}
+            base = (row["base_status"], b_body)
+            cache.setdefault(_key(r["method"], r["url"], a_h, r["body"]), base)
+            cache.setdefault(_key(r["method"], r["url"], swap_identity(a_h, strip, identities[name]),
+                                  r["body"]), others[name])
+            a_ids, p_ids = id_values(r["url"]), id_values(p["url"])
+            diff = [k for k in a_ids if k in p_ids and a_ids[k] != p_ids[k]]
+            if not (200 <= others[name][0] < 300 or diff):
+                continue  # replay blocked and no IDs to swap: nothing to measure
+            own_h = swap_identity({**p["headers"], **extra}, strip, identities[name])
+            control = fetch(p["method"], p["url"], own_h, p["body"])
+            pairs.append((r, row, base, others[name], p, own_h, control, a_ids, diff, a_h))
+
+        a_bodies = [b for b, _ in bodies]
+        controls = [pr[6] for pr in pairs if 200 <= pr[6][0] < 300]
+        p_marks = {s for c in controls for s in json_strings(c[1])
+                   if not any(s in b for b in a_bodies)}
+
+        for r, row, base, replay, p, own_h, control, a_ids, diff, a_h in pairs:
+            res = row["results"][name]
+            if res["verdict"] in ("LIKELY", "CHECK", "SAME") and 200 <= control[0] < 300:
+                v, _, sc, _ = judge_peer(replay, base, control, a_marks, p_marks, threshold, volatile)
+                res["own_similarity"] = round(sc, 2)
+                if v == "LIKELY" or (v == "SAME" and same):
+                    res["verdict"], res["basis"] = v, "peer"
+            if not (diff and 200 <= base[0] < 300 and 200 <= control[0] < 300):
+                continue
+            anon_sees = any(row["results"][n]["verdict"] in ("PUBLIC", "ANON")
+                            for n in row["results"] if not identities.get(n))
+            # (caller, owner, url, headers, owner's own, caller's own, owner marks, caller marks)
+            checks = [("A", name, p["url"], a_h, control, base, [], a_marks)]
+            if len(diff) >= 2:
+                checks += [(name, "A", with_ids(p["url"], {k: a_ids[k]}), own_h, base, control,
+                            a_marks, p_marks) for k in diff[:MAX_SWAP_SLOTS]]
+            for caller, owner, url, headers, o_own, c_own, om, cm in checks:
+                s = urlsplit(url)
+                if (caller, url) in seen or (danger and danger.search(s.path + "?" + s.query)):
+                    continue
+                seen.add((caller, url))
+                x = fetch(p["method"], url, headers, p["body"])
+                v, so, sc, hits = judge_peer(x, o_own, c_own, om, cm, threshold, volatile)
+                if v == "LIKELY" and anon_sees:
+                    v = "PUBLIC"  # anonymous reads A's object on this route: public data
+                swaps.append({"method": p["method"], "url": url, "via": "swap",
+                              "of": mask_url(r["url"]), "owner": owner, "base_status": o_own[0],
+                              "results": {caller: {"status": x[0], "verdict": v,
+                                                   "similarity": round(so, 2),
+                                                   "own_similarity": round(sc, 2),
+                                                   "leaked": hits}}})
+    return swaps
 
 
 RANK = {"LEAK": 0, "ANON": 1, "LIKELY": 2, "CHECK": 3, "SAME": 4, "PUBLIC": 5, "BLOCKED": 6}
@@ -454,30 +662,37 @@ def report(rows, identities):
              "(public, or an IDOR with no auth at all); "
              "LIKELY = 2xx, object ID in the URL, body very similar to A's; "
              "CHECK = 2xx but different, look by hand; SAME = similar but no ID in the URL, "
-             "probably the user's own data; PUBLIC = anonymous sees it too; BLOCKED = non-2xx.", ""]
+             "probably the user's own data; PUBLIC = anonymous sees it too; BLOCKED = non-2xx. "
+             "`*` = measured against the peer's own response from its HAR (--peer).", ""]
+    swaps = [row for row in rows if row.get("via") == "swap"]
+    rows = [row for row in rows if row.get("via") != "swap"]
     dead = sum(not 200 <= row["base_status"] < 300 or "base_denied" in row for row in rows)
     if dead:
         lines += [f"> **Warning:** A's own replay is not 2xx on {dead} request(s). The HAR "
                   "session may have expired; BLOCKED on those rows proves nothing.", ""]
     findings = sorted(((RANK[res["verdict"]], name, row, res)
-                       for row in rows for name, res in row["results"].items()
+                       for row in rows + swaps for name, res in row["results"].items()
                        if res["verdict"] in FINDINGS), key=lambda t: t[0])
     lines += ["## Findings", ""]
     if not findings:
         lines.append("None.")
     for _, name, row, res in findings:
         extra = f", leaked: {', '.join(res['leaked'])}" if res["leaked"] else ""
+        tag = f" [swap, {row['owner']}'s object]" if row.get("via") == "swap" else ""
         lines.append(f"- **{res['verdict']}** `{row['method']} {label(row)}` "
-                     f"as {name}: {res['status']} (similarity {res['similarity']}{extra})")
+                     f"as {name}{tag}: {res['status']} (similarity {res['similarity']}{extra})")
     lines += ["", "## All requests", "",
               "| # | Request | A | " + " | ".join(identities) + " |",
               "| --- | --- | --- | " + " | ".join("---" for _ in identities) + " |"]
     for i, row in enumerate(rows, 1):
-        cells = [f"{row['results'][n]['verdict']} {row['results'][n]['status']}"
+        cells = [f"{row['results'][n]['verdict']}{'*' if row['results'][n].get('basis') else ''} "
+                 f"{row['results'][n]['status']}"
                  + (f" ({row['results'][n]['reason']})" if row['results'][n].get("reason") else "")
                  for n in identities]
         lines.append(f"| {i} | `{row['method']} {label(row)}` | {row['base_status']} | "
                      + " | ".join(cells) + " |")
+    if swaps:
+        lines += report_swaps(swaps)
     return "\n".join(lines) + "\n"
 
 
@@ -514,6 +729,31 @@ def sarif(rows):
                       "results": results}]}
 
 
+def report_swaps(swaps):
+    lines = ["", "## ID swap (peer HAR)", "",
+             "One object ID swapped between A's and the peer's URL for the same route. Owner = "
+             "whose object the URL names; Owner's own = its status on its own request.", "",
+             "| # | Request | Swapped from | Caller | Owner | Owner's own | Result |",
+             "| --- | --- | --- | --- | --- | --- | --- |"]
+    for i, row in enumerate(swaps, 1):
+        (caller, res), = row["results"].items()
+        lines.append(f"| S{i} | `{row['method']} {path(row['url'])}` | `{path(row['of'])}` | {caller} "
+                     f"| {row['owner']} | {row['base_status']} | {res['verdict']} {res['status']} |")
+    return lines
+
+
+def load_peers(parser, a, config):
+    """--peer NAME=PATH -> {NAME: requests}, filtered exactly like A's HAR."""
+    peers = {}
+    for spec in a.peer:
+        name, eq, har = spec.partition("=")
+        if not eq or not config["identities"].get(name):
+            parser.error(f"--peer {spec}: NAME must be an identity with credentials in the config")
+        peers[name] = load_requests(har, a.scope, a.unsafe, a.subdomains, a.exclude)
+        print(f"peer {name}: {len(peers[name])} in-scope requests", file=sys.stderr)
+    return peers
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("har", help="HAR captured as user A")
@@ -536,7 +776,11 @@ def main(argv=None):
     p.add_argument("--no-learn", action="store_true",
                    help="do not learn A's markers from ID-less endpoints")
     p.add_argument("--delay", type=float, default=1.0, help="seconds between requests")
-    p.add_argument("--threshold", type=float, default=0.9, help="similarity for LIKELY")
+    p.add_argument("--threshold", type=float, default=0.9,
+                   help="similarity for LIKELY: JSON key overlap x equal-value share, else difflib")
+    p.add_argument("--peer", action="append", default=[], metavar="NAME=PATH",
+                   help="HAR captured by identity NAME of the config; pairs routes for measured "
+                        "SAME and ID swaps. Repeatable")
     p.add_argument("--unsafe", action="store_true",
                    help="also replay non-GET methods (POST/PUT/DELETE can change data)")
     p.add_argument("--proxy", help="e.g. http://127.0.0.1:8080 for Burp")
@@ -552,6 +796,7 @@ def main(argv=None):
     if skipped:
         print("GraphQL skipped: " + ", ".join(f"{n} {k}" for k, n in sorted(skipped.items())),
               file=sys.stderr)
+    peers = load_peers(p, a, config)
     strip = {s.lower() for s in config.get("strip", DEFAULT_STRIP)}
     if reqs and not any(strip & {k.lower() for k in r["headers"]} for r in reqs):
         print("warning: no request in the HAR carries a credential header. Chrome's default "
@@ -563,7 +808,7 @@ def main(argv=None):
                   + (f" ({r['graphql']['label']})" if r.get("graphql") else ""))
         return 0
     rows = run(reqs, config, make_opener(a.proxy, a.insecure), a.delay, a.threshold,
-               learn=not a.no_learn, same=not a.no_same)
+               learn=not a.no_learn, same=not a.no_same, peers=peers, exclude=a.exclude)
     with open(a.out, "w", encoding="utf-8") as f:
         f.write(report(rows, list(config["identities"])))
     if a.json:
