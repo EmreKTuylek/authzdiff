@@ -352,8 +352,9 @@ def main(argv=None):
     print(f"{len(reqs)} in-scope requests, {len(config['identities'])} identities", file=sys.stderr)
     strip = {s.lower() for s in config.get("strip", DEFAULT_STRIP)}
     if reqs and not any(strip & {k.lower() for k in r["headers"]} for r in reqs):
-        print("warning: no request in the HAR carries a credential header. Chrome strips them "
-              "unless you use 'Export HAR (with sensitive data)'.", file=sys.stderr)
+        print("warning: no request in the HAR carries a credential header. Chrome's default "
+              "export is sanitized: enable 'Allow to generate HAR with sensitive data' in "
+              "DevTools settings, then use 'Export HAR (with sensitive data)'.", file=sys.stderr)
     if a.dry_run:
         for r in reqs:
             print(f"{r['method']} {mask_url(r['url'])}")

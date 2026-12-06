@@ -28,7 +28,7 @@ AuthzDiff decides, and where it runs.
 | **AuthzDiff** | One Python file, no dependencies | Similarity plus *why*: object ID in the URL (LIKELY vs SAME), anonymous column (PUBLIC), A's markers learned from `/me`-style endpoints (LEAK) | No, GET only by default |
 
 Where AuthzDiff is the better pick: you have a HAR, not a running Burp; you want to read the
-whole tool before pointing it at a bug bounty target (≈300 lines, stdlib only); you want a
+whole tool before pointing it at a bug bounty target (under 400 lines, stdlib only); you want a
 report that explains each verdict instead of a confidence score. Where it is not: write
 operations (BFLA), CSRF-token refresh, IDs carried in JSON or GraphQL bodies, OpenAPI input.
 For those, use Auth Analyzer or possession.
@@ -126,8 +126,11 @@ rows: if B's response carries A's email, it is a LEAK either way.
   and the JSON, so attaching a report to a bug report does not hand over A's session.
 - Responses are read up to 2 MB. Network errors, cut-off responses and non-ASCII headers mark a
   row as status 0 instead of crashing the run.
-- If no request in the HAR carries a credential header, you get a warning: Chrome removes them
-  unless you use "Export HAR (with sensitive data)".
+- If no request in the HAR carries a credential header, you get a warning. Chrome's default
+  export is sanitized and drops `Cookie` and `Authorization`. Enable "Allow to generate HAR
+  with sensitive data" in DevTools settings, then use "Export HAR (with sensitive data)"
+  ([Chromium change](https://chromium.googlesource.com/devtools/devtools-frontend/+/acd96a60464188fbf7c4476ec883ec65bba3dfdf)).
+  That file holds your live session: keep it out of git (`*.har` is ignored here).
 - HTTP/2 HARs that split `Cookie` into one header per cookie are merged back. Entries served
   from the browser cache are skipped.
 - Redirects are not followed, so a bounce to the login page counts as BLOCKED instead of a 200
