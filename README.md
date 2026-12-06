@@ -165,7 +165,7 @@ no login at all.
 
 How it got here:
 
-1. The first version reported 11 candidates. 7 were "own data" or public pages, which led to
+1. The first version reported 11 candidates. 8 were "own data" or public pages (6 endpoints), which led to
    the SAME and PUBLIC verdicts (3 findings, all real).
 2. An independent review by a second model found that the PUBLIC rule also hid unauthenticated
    IDORs, and that a real browser HAR would break it in several places (split HTTP/2 cookies,
