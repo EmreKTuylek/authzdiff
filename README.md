@@ -14,6 +14,25 @@ Testing authorization by hand means swapping cookies in Burp Repeater one reques
 Autorize does this inside Burp. AuthzDiff works from a HAR file, so it runs offline from any
 browser, fits in a script, and leaves a report you can attach to your notes.
 
+## How it compares
+
+The idea (browse as A, replay as B and as anonymous, compare) is not new. What differs is how
+AuthzDiff decides, and where it runs.
+
+| Tool | Runs as | How it decides | Writes (POST/DELETE) |
+| --- | --- | --- | --- |
+| [Autorize](https://github.com/Quitten/Autorize) | Burp extension | Same status line, then user-defined enforcement detectors, then **exact** body equality. Any dynamic value (token, timestamp) gives "Is enforced???" | Yes |
+| [Auth Analyzer](https://github.com/simioni87/auth_analyzer) | Burp extension | SAME (identical body), SIMILAR (same code, body length ±5%), DIFFERENT. Strong at extracting CSRF tokens and session values per role | Yes |
+| [Caido Autorize](https://docs.caido.io/app/tutorials/autorize) | Caido plugin | ALLOW / DENY / UNCERTAIN, overridable with HTTPQL rules | Yes |
+| [possession](https://github.com/bugsyhewitt/possession) | Go CLI | Owner baseline, verdict ladder with confidence bands, owner markers (optionally learned), many mutators. HAR, OpenAPI, Postman, Burp input; SARIF/JSON/Markdown out | Opt-in |
+| **AuthzDiff** | One Python file, no dependencies | Similarity plus *why*: object ID in the URL (LIKELY vs SAME), anonymous column (PUBLIC), A's markers learned from `/me`-style endpoints (LEAK) | No, GET only by default |
+
+Where AuthzDiff is the better pick: you have a HAR, not a running Burp; you want to read the
+whole tool before pointing it at a bug bounty target (≈300 lines, stdlib only); you want a
+report that explains each verdict instead of a confidence score. Where it is not: write
+operations (BFLA), CSRF-token refresh, IDs carried in JSON or GraphQL bodies, OpenAPI input.
+For those, use Auth Analyzer or possession.
+
 ## Usage
 
 ```bash
