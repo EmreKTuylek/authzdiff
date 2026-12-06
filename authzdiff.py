@@ -23,6 +23,10 @@ SAFE_METHODS = {"GET"}
 DROP_HEADERS = {"host", "content-length", "connection", "accept-encoding", "transfer-encoding",
                 "if-none-match", "if-modified-since"}
 MAX_DIFF_CHARS = 20000  # ponytail: similarity on the first 20k chars only; enough for API JSON
+# A browser HAR is mostly assets; replaying them only adds PUBLIC/SAME noise.
+STATIC_EXT = (".js", ".mjs", ".css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico",
+              ".webp", ".avif", ".woff", ".woff2", ".ttf", ".otf", ".mp4", ".webm", ".mp3")
+STATIC_TYPES = {"script", "stylesheet", "image", "font", "media", "manifest"}
 
 
 def in_scope(url, scope):
@@ -30,14 +34,19 @@ def in_scope(url, scope):
     return host == scope or host.endswith("." + scope)
 
 
+def is_static(entry):
+    return (entry.get("_resourceType") in STATIC_TYPES
+            or urlsplit(entry["request"]["url"]).path.lower().endswith(STATIC_EXT))
+
+
 def load_requests(har_path, scope, unsafe=False):
-    with open(har_path, encoding="utf-8") as f:
+    with open(har_path, encoding="utf-8-sig") as f:  # -sig: some exporters write a BOM
         entries = json.load(f)["log"]["entries"]
     out, seen = [], set()
     for e in entries:
         r = e["request"]
         method, url = r["method"].upper(), r["url"]
-        if not in_scope(url, scope) or (method not in SAFE_METHODS and not unsafe):
+        if not in_scope(url, scope) or (method not in SAFE_METHODS and not unsafe) or is_static(e):
             continue
         if (method, url) in seen:
             continue
@@ -158,27 +167,27 @@ def path(url):
 
 
 def report(rows, identities):
-    lines = ["# AuthzDiff raporu", "",
-             "Taban: HAR'daki kimlik (A). LEAK = A'nin isaretleyicisi diger kimligin cevabinda; "
-             "LIKELY = 2xx, URL'de nesne kimligi var ve cevap A'ninkine cok benziyor; "
-             "CHECK = 2xx ama farkli, elle bak; SAME = benzer ama URL'de kimlik yok, kullanicinin "
-             "kendi verisi olabilir; PUBLIC = anonim de goruyor; BLOCKED = 2xx disi.", ""]
+    lines = ["# AuthzDiff report", "",
+             "Baseline: the identity in the HAR (A). LEAK = one of A's markers is in another "
+             "identity's response; LIKELY = 2xx, object ID in the URL, body very similar to A's; "
+             "CHECK = 2xx but different, look by hand; SAME = similar but no ID in the URL, "
+             "probably the user's own data; PUBLIC = anonymous sees it too; BLOCKED = non-2xx.", ""]
     dead = sum(not 200 <= row["base_status"] < 300 for row in rows)
     if dead:
-        lines += [f"> **Uyari:** {dead} istekte A'nin tabani 2xx degil. HAR'daki oturum suresi "
-                  "dolmus olabilir; o satirlarda BLOCKED sonucu hicbir sey kanitlamaz.", ""]
+        lines += [f"> **Warning:** A's own replay is not 2xx on {dead} request(s). The HAR "
+                  "session may have expired; BLOCKED on those rows proves nothing.", ""]
     findings = sorted(((RANK[res["verdict"]], name, row, res)
                        for row in rows for name, res in row["results"].items()
                        if res["verdict"] in ("LEAK", "LIKELY")), key=lambda t: t[0])
-    lines += ["## Bulgu adaylari", ""]
+    lines += ["## Findings", ""]
     if not findings:
-        lines.append("Yok.")
+        lines.append("None.")
     for _, name, row, res in findings:
-        extra = f", sizan: {', '.join(res['leaked'])}" if res["leaked"] else ""
+        extra = f", leaked: {', '.join(res['leaked'])}" if res["leaked"] else ""
         lines.append(f"- **{res['verdict']}** `{row['method']} {path(row['url'])}` "
-                     f"as {name}: {res['status']} (benzerlik {res['similarity']}{extra})")
-    lines += ["", "## Tum istekler", "",
-              "| # | Istek | A | " + " | ".join(identities) + " |",
+                     f"as {name}: {res['status']} (similarity {res['similarity']}{extra})")
+    lines += ["", "## All requests", "",
+              "| # | Request | A | " + " | ".join(identities) + " |",
               "| --- | --- | --- | " + " | ".join("---" for _ in identities) + " |"]
     for i, row in enumerate(rows, 1):
         cells = [f"{row['results'][n]['verdict']} {row['results'][n]['status']}" for n in identities]
@@ -204,12 +213,12 @@ def main(argv=None):
     with open(a.config, encoding="utf-8") as f:
         config = json.load(f)
     reqs = load_requests(a.har, a.scope, a.unsafe)
-    print(f"{len(reqs)} istek kapsamda, {len(config['identities'])} kimlik", file=sys.stderr)
+    print(f"{len(reqs)} in-scope requests, {len(config['identities'])} identities", file=sys.stderr)
     rows = run(reqs, config, make_opener(a.proxy, a.insecure), a.delay, a.threshold)
     with open(a.out, "w", encoding="utf-8") as f:
         f.write(report(rows, list(config["identities"])))
     hits = sum(r["verdict"] in ("LEAK", "LIKELY") for row in rows for r in row["results"].values())
-    print(f"rapor: {a.out}, bulgu adayi: {hits}", file=sys.stderr)
+    print(f"report: {a.out}, findings: {hits}", file=sys.stderr)
     return 1 if hits else 0
 
 

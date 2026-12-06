@@ -51,6 +51,8 @@ def har(port):
         entry("GET", f"{base}/api/docs/1"), entry("GET", f"{base}/api/docs/2"),
         entry("GET", f"{base}/api/public"), entry("GET", f"{base}/api/docs/1"),  # duplicate
         entry("GET", f"{base}/api/me/cart"),
+        entry("GET", f"{base}/static/app.js?v=3"),  # static asset: noise, skipped
+        {**entry("GET", f"{base}/fonts/x"), "_resourceType": "font"},  # Chrome HAR type field
         entry("POST", f"{base}/api/docs/1/delete"),  # unsafe, skipped by default
         entry("OPTIONS", f"{base}/api/docs/1"),  # CORS preflight: no body, would read as LIKELY
         entry("GET", "https://analytics.example.com/t"),  # out of scope
@@ -82,7 +84,16 @@ def test_end_to_end():
             ("/api/me/cart", "B"): "SAME", ("/api/me/cart", "anon"): "BLOCKED",  # no ID in URL
         }, got
         md = authzdiff.report(rows, ["B", "anon"])
-        assert "**LEAK** `GET /api/docs/1` as B" in md and "sizan: alice@example.com" in md
+        assert "**LEAK** `GET /api/docs/1` as B" in md and "leaked: alice@example.com" in md
+
+        # the CLI end to end: files in, report out, exit code 1 on findings
+        cfg_path, out = os.path.join(tmp, "config.json"), os.path.join(tmp, "r.md")
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            json.dump(config, f)
+        code = authzdiff.main([har_path, "-c", cfg_path, "-s", "127.0.0.1", "--delay", "0", "-o", out])
+        assert code == 1
+        with open(out, encoding="utf-8") as f:
+            assert "## Findings" in f.read()
     finally:
         server.shutdown()
 
@@ -97,7 +108,7 @@ def test_report_warns_on_dead_baseline_and_escapes_pipes():
     rows = [{"method": "GET", "url": "http://h/a?x=1|2", "base_status": 302,
              "results": {"B": {"status": 302, "verdict": "BLOCKED", "similarity": 0.0, "leaked": []}}}]
     md = authzdiff.report(rows, ["B"])
-    assert "1 istekte A'nin tabani 2xx degil" in md, md
+    assert "not 2xx on 1 request(s)" in md, md
     assert "x=1\\|2" in md, md
 
 

@@ -74,6 +74,8 @@ expired, and the BLOCKED results on those rows prove nothing.
 - A 1-second delay between requests.
 - Redirects are not followed, so a bounce to the login page counts as BLOCKED instead of a 200
   login page.
+- Static assets (scripts, styles, images, fonts) are skipped, by extension and by Chrome's
+  `_resourceType`, so a real browser HAR boils down to the API calls.
 - The browser's `If-None-Match` / `If-Modified-Since` headers are dropped. Left in, they turn
   every replay into a bodyless 304 that hides real access.
 
@@ -115,4 +117,7 @@ endpoint, then checks that each one gets the right verdict.
   whose ID sits in a POST or GraphQL body, or uses a name instead of an ID, shows up as SAME.
   Markers still catch it as LEAK.
 - PUBLIC needs an identity with no credentials (`"anon": {}`) in the config.
-- Report text is in Turkish.
+
+## License
+
+MIT
