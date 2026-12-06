@@ -1,0 +1,23 @@
+{
+ "target": "OWASP VAmPI (erev0s/VAmPI f16052d), vulnerable=1",
+ "source": "VAmPI README (action table, 'List of Vulnerabilities') and api_views/*.py, models/*.py",
+ "out_of_scope": "Write-only issues, not replayable as GET: unauthorized password change (PUT /users/v1/{username}/password), mass assignment (admin flag on register), RegexDoS (PUT .../email), user/password enumeration (POST login), SQLi in GET /users/v1/{username} (an injection, not an access-control issue), JWT weak key, rate limiting, admin-only DELETE.",
+ "labels": [
+  {"pattern": "/", "identity": "*", "vulnerable": false,
+   "why": "home page, public"},
+  {"pattern": "/me", "identity": "*", "vulnerable": false,
+   "why": "users.me() returns the user named in the caller's own token; 401 without one"},
+  {"pattern": "/users/v1", "identity": "*", "vulnerable": false,
+   "why": "README: 'Displays all users with basic information'; 'an unregistered user can see minimal information about the dummy users'. Intended public listing (username, email). Debatable, see README caveats"},
+  {"pattern": "/users/v1/[^/_][^/]*", "identity": "*", "vulnerable": false,
+   "why": "README: 'Displays user by username', no auth by design, returns the same username+email as /users/v1. Its listed flaw is SQLi, not access control. Debatable"},
+  {"pattern": "/users/v1/_debug", "identity": "*", "vulnerable": true,
+   "why": "README 'Excessive Data Exposure through debug endpoint': users.debug() returns every user's password and admin flag, no auth, for anyone"},
+  {"pattern": "/books/v1", "identity": "*", "vulnerable": false,
+   "why": "README 'Retrieves all books': titles and owner usernames only, secrets are not included (Book.json)"},
+  {"pattern": "/books/v1/[^/]+", "identity": "B", "vulnerable": true,
+   "why": "README 'Broken Object Level Authorization'; books.get_by_title() with vuln=1 filters by title only: any logged-in user reads another user's secret. README: 'only the owner of the book should be allowed to view the secret'"},
+  {"pattern": "/books/v1/[^/]+", "identity": "anon", "vulnerable": false,
+   "why": "token_validator() -> 401 without a token"}
+ ]
+}
