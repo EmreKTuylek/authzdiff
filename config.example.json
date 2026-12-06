@@ -1,0 +1,9 @@
+{
+  "strip": ["Cookie", "Authorization"],
+  "identities": {
+    "B": {"Cookie": "session=PASTE_USER_B_SESSION"},
+    "anon": {}
+  },
+  "extra_headers": {"X-Bug-Bounty": "your-h1-username"},
+  "markers": ["user-a@example.com", "A_ACCOUNT_ID"]
+}

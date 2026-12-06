@@ -1,0 +1,5 @@
+# real sessions and captured traffic never go to git
+config.json
+*.har
+authzdiff-report*.md
+__pycache__/
