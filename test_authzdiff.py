@@ -79,7 +79,9 @@ def test_end_to_end():
         assert [urlpath(r["url"]) for r in reqs] == ["/api/docs/1", "/api/docs/2", "/api/public",
                                                      "/api/me/cart"]
         assert "Accept-Encoding" not in reqs[0]["headers"] and ":authority" not in reqs[0]["headers"]
-        assert len(authzdiff.load_requests(har_path, "127.0.0.1", unsafe=True)) == 6
+        # --unsafe: POST .../delete still skipped by the dangerous-path filter, OPTIONS never sent
+        assert len(authzdiff.load_requests(har_path, "127.0.0.1", unsafe=True)) == 4
+        assert len(authzdiff.load_requests(har_path, "127.0.0.1", unsafe=True, exclude="")) == 5
 
         rows = authzdiff.run(reqs, config, authzdiff.make_opener(), delay=0)
         got = {(urlpath(r["url"]), n): res["verdict"] for r in rows for n, res in r["results"].items()}
@@ -135,6 +137,61 @@ def test_learn_markers_skips_nonces_and_shared_values():
     assert authzdiff.json_strings("<html>not json</html>") == set()
 
 
+def test_load_requests_real_browser_har():
+    """Gemini review: subdomain/scheme scope, logout, HTTP/2 split cookies, cache hits."""
+    def e(url, headers=(("Cookie", "session=a"),), **extra):
+        return {"request": {"method": "GET", "url": url,
+                            "headers": [{"name": n, "value": v} for n, v in headers]}, **extra}
+    entries = [
+        e("https://app.t.com/api/x/1"),
+        e("https://support.t.com/api/y"),                      # subdomain: out unless asked
+        e("ftp://app.t.com/z"),                                # not http(s)
+        e("https://APP.T.COM/api/logout"),                     # kills sessions
+        e("https://app.t.com/api/x/2", headers=(("cookie", "session=a"), ("cookie", "_ga=1"))),
+        e("https://app.t.com/api/x/3", headers=(), _fromCache="memory"),
+        e("https://app.t.com/api/x/3"),                        # the real one after the cache hit
+    ]
+    tmp = tempfile.mkdtemp()
+    har_path = os.path.join(tmp, "b.har")
+    with open(har_path, "w", encoding="utf-8") as f:
+        json.dump({"log": {"entries": entries}}, f)
+    reqs = authzdiff.load_requests(har_path, "App.T.com")
+    assert [urlpath(r["url"]) for r in reqs] == ["/api/x/1", "/api/x/2", "/api/x/3"], reqs
+    assert reqs[1]["headers"] == {"cookie": "session=a; _ga=1"}
+    assert reqs[2]["headers"] == {"Cookie": "session=a"}
+    assert len(authzdiff.load_requests(har_path, "t.com", subdomains=True)) == 4
+
+
+def test_judge_edge_cases():
+    m = ["alice@example.com"]
+    # A's session died (401) but B still reads A's email: LEAK, not CHECK
+    assert authzdiff.judge((401, "no"), (200, '{"e":"alice@example.com"}'), m, 0.9)[0] == "LEAK"
+    # both redirected to the same presigned URL: not BLOCKED
+    loc = "<redirect https://s3.example.com/alice.pdf?X-Amz-Signature=abc>"
+    assert authzdiff.judge((302, loc), (302, loc), [], 0.9)[0] == "LIKELY"
+    assert authzdiff.judge((200, "x"), (302, "<redirect /login>"), [], 0.9)[0] == "BLOCKED"
+
+
+def test_refine_anon_and_bfla():
+    ids = {"B": {"Cookie": "b"}, "anon": {}}
+    def row(url, b, anon):
+        return {"url": url, "results": {"B": {"verdict": b}, "anon": {"verdict": anon}}}
+    r = row("http://h/api/invoices/1042", "LIKELY", "LIKELY")  # IDOR with no auth at all
+    authzdiff.refine(r, ids)
+    assert (r["results"]["anon"]["verdict"], r["results"]["B"]["verdict"]) == ("ANON", "PUBLIC")
+    r = row("http://h/api/admin/settings", "LIKELY", "BLOCKED")
+    authzdiff.refine(r, ids, same=False)
+    assert r["results"]["B"]["verdict"] == "LIKELY"  # BFLA run keeps it
+
+
+def test_mask_url_and_send_errors():
+    assert authzdiff.mask_url("http://h/a?id=5&access_token=s3cr3t&X-Amz-Signature=x") == \
+        "http://h/a?id=5&access_token=***&X-Amz-Signature=***"
+    status, _ = authzdiff.send(authzdiff.make_opener(), "GET", "http://127.0.0.1:9/x",
+                               {"Referer": "https://t.com/çay"}, None, timeout=2)
+    assert status == 0  # non-latin-1 header: no crash
+
+
 def test_swap_identity_is_case_insensitive():
     out = authzdiff.swap_identity({"cookie": "session=a", "Authorization": "Bearer A", "X": "1"},
                                   ["Cookie", "Authorization"], {"Cookie": "session=b"})
@@ -151,7 +208,9 @@ def test_report_warns_on_dead_baseline_and_escapes_pipes():
 
 def test_has_object_id():
     yes = ["/rest/basket/6", "/api/Users/26?x=1", "/doc?id=42",
-           "/files/3f2a9c1e-8b7d-4e6f-9a01-1234567890ab", "/s/aB3dE5fG7hJ9"]
+           "/files/3f2a9c1e-8b7d-4e6f-9a01-1234567890ab", "/s/aB3dE5fG7hJ9",
+           "/api/users/26.json", "/invoices/1042.pdf", "/orders/ord_42", "/node/org:123",
+           "/q?id=VXNlcjoxMg%3D%3D"]
     no = ["/rest/user/whoami", "/api/v2/orders", "/rest/deluxe-membership", "/search?q=shoes"]
     for p in yes:
         assert authzdiff.has_object_id("http://h" + p), p
@@ -166,6 +225,10 @@ def urlpath(u):
 if __name__ == "__main__":
     test_swap_identity_is_case_insensitive()
     test_has_object_id()
+    test_load_requests_real_browser_har()
+    test_judge_edge_cases()
+    test_refine_anon_and_bfla()
+    test_mask_url_and_send_errors()
     test_report_warns_on_dead_baseline_and_escapes_pipes()
     test_learn_markers_skips_nonces_and_shared_values()
     test_learned_markers()

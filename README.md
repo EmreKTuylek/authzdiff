@@ -44,29 +44,35 @@ To see every replay in Burp's history, add `--proxy http://127.0.0.1:8080 --inse
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `-s, --scope` | required | Target host. Subdomains are included, other hosts are skipped |
+| `-s, --scope` | required | Target host, matched exactly (case-insensitive). Other hosts are skipped |
+| `--subdomains` | off | Also replay to subdomains. B's credentials go there too, so check the program's scope first |
+| `--exclude` | logout, delete, oauth, reset… | Regex on path+query of requests to skip. `''` disables it |
+| `--dry-run` | off | Print what would be replayed, send nothing |
 | `--delay` | `1.0` | Seconds between requests |
 | `--threshold` | `0.9` | Body similarity needed for LIKELY |
-| `--unsafe` | off | Also replay non-GET methods. **POST/PUT/DELETE can change data** |
+| `--unsafe` | off | Also replay POST/PUT/PATCH/DELETE. **They can change data** |
+| `--no-same` | off | Keep LIKELY on URLs without an object ID. Use it for admin-vs-user (BFLA) runs |
+| `--no-learn` | off | Do not learn A's markers from ID-less endpoints |
 | `-o, --out` | `authzdiff-report.md` | Report path |
 | `--json` | off | Also write the raw results as JSON |
-| `--no-learn` | off | Do not learn A's markers from ID-less endpoints |
 
-The exit code is 1 when there is at least one LEAK or LIKELY, so the tool can gate a script.
+The exit code is 1 when there is at least one LEAK, ANON or LIKELY, so the tool can gate a
+script. Start with `--dry-run` on a new HAR.
 
 ### Config
 
 ```json
 {
-  "strip": ["Cookie", "Authorization"],
   "identities": { "B": {"Cookie": "session=..."}, "anon": {} },
   "extra_headers": {"X-Bug-Bounty": "your-h1-username"},
   "markers": ["user-a@example.com"]
 }
 ```
 
-- `strip`: headers removed from A's request before an identity's own headers are added. If the
-  target authenticates with a custom header such as `X-Auth-Token`, add it here.
+- `strip` (optional): headers removed from A's request before an identity's own headers are
+  added. The default covers `Cookie`, `Authorization`, `Proxy-Authorization`, `X-API-Key`,
+  `X-Auth-Token`, `X-Access-Token`, `X-CSRF-Token` and `X-XSRF-Token`. If the target uses
+  another header, give the full list here.
 - `identities`: everyone to replay as. An empty object means no credentials at all.
 - `extra_headers`: sent with every request, A's included. Use this for a program's required header.
 - `markers` (optional): values that belong only to A (email, account ID). If one shows up in
@@ -82,7 +88,7 @@ You usually don't need to write markers. Endpoints without an object ID in the U
 2. Values that also appear in B's or anon's response on the same endpoint are dropped (shared
    data such as a plan name).
 3. What is left belongs to A. If any of it shows up in another identity's response anywhere
-   else, that row is a LEAK, unless the anonymous identity sees it too (then it is public).
+   else, that row is a LEAK, for the anonymous identity too.
 
 This costs one extra request per ID-less endpoint. Turn it off with `--no-learn`. Only strings
 of 6+ characters are learned. Short values and numbers match by chance too often.
@@ -92,22 +98,38 @@ of 6+ characters are learned. Short values and numbers match by chance too often
 | Verdict | Meaning |
 | --- | --- |
 | **LEAK** | A marker of A's appears in the other identity's response. Strongest signal |
+| **ANON** | The anonymous identity gets A's response on a URL with an object ID. Either a public resource (a product page) or an IDOR with no auth at all. Look at it |
 | **LIKELY** | 2xx, the URL carries an object ID, and the body is at least 90% similar to A's |
 | **CHECK** | 2xx but the body differs. Look at it by hand |
 | **SAME** | Similar body, but the URL has no object ID (`/me`, `/whoami`): most likely each user's own, identical-looking data |
-| **PUBLIC** | The anonymous identity gets the same response, so the page is public |
-| **BLOCKED** | Any non-2xx response, including a redirect to login |
+| **PUBLIC** | The anonymous identity gets the same response on a URL without an object ID, so the page is public. B's cell on an ANON row is PUBLIC too |
+| **BLOCKED** | Any non-2xx response, including a redirect to login. A redirect to the *same* place A was sent (a presigned download URL) is compared like a 2xx instead |
 
-Only LEAK and LIKELY are listed as findings. SAME and PUBLIC stay in the full table.
+Only LEAK, ANON and LIKELY are listed as findings. SAME and PUBLIC stay in the full table.
 
 If A's own replay is not 2xx, the report warns at the top: the session in the HAR has probably
-expired, and the BLOCKED results on those rows prove nothing.
+expired, and the BLOCKED results on those rows prove nothing. A's markers still count on those
+rows: if B's response carries A's email, it is a LEAK either way.
 
 ## Safety defaults
 
-- Only GET by default. It changes nothing and returns a body to compare.
-- `--scope` is required, so third-party hosts in the HAR (analytics, CDNs) are never contacted.
+- Only GET by default. It changes nothing and returns a body to compare. HEAD and OPTIONS are
+  never replayed, not even with `--unsafe`: they return empty bodies that look like a match.
+- GETs that still change state are skipped: `/logout` replayed as A and then as B would kill
+  both sessions and turn every later row into a false BLOCKED. Same for delete, revoke,
+  unsubscribe, OAuth callbacks and reset links. See `--exclude`.
+- `--scope` is required and matches one host exactly. Third-party hosts in the HAR, and
+  subdomains that may point at a third party (support, payments), never see B's credentials.
+  Only `http` and `https` URLs are sent.
 - A 1-second delay between requests.
+- Token-like query values (`token`, `key`, `sig`, `session`, `code`…) are masked in the report
+  and the JSON, so attaching a report to a bug report does not hand over A's session.
+- Responses are read up to 2 MB. Network errors, cut-off responses and non-ASCII headers mark a
+  row as status 0 instead of crashing the run.
+- If no request in the HAR carries a credential header, you get a warning: Chrome removes them
+  unless you use "Export HAR (with sensitive data)".
+- HTTP/2 HARs that split `Cookie` into one header per cookie are merged back. Entries served
+  from the browser cache are skipped.
 - Redirects are not followed, so a bounce to the login page counts as BLOCKED instead of a 200
   login page.
 - Static assets (scripts, styles, images, fonts) are skipped, by extension and by Chrome's
@@ -130,11 +152,21 @@ A's were replayed as B and as anonymous:
 | `/api/Users` | **LEAK** | BLOCKED | Any user can list every user |
 | `/api/Addresss/7`, `/api/Cards/7` | BLOCKED | BLOCKED | Owner check present |
 | `/rest/user/whoami`, `/rest/order-history`, `/rest/wallet/balance`, `/rest/deluxe-membership` | SAME | – | B's own data |
-| `/api/Products/1`, `/api/Feedbacks` | PUBLIC | PUBLIC | Public catalog |
+| `/api/Products/1` | PUBLIC | **ANON** | Public catalog |
+| `/api/Feedbacks` | PUBLIC | PUBLIC | Public feedback list |
 
-3 findings, 3 real, no false positives. The same 3 come out with an empty `markers` list: A's
-email is learned from `/rest/user/whoami` and both `/api/Users` rows become LEAK on their own. The first version reported 11 candidates: 7 were
-"own data" or public pages. That run is what led to the SAME and PUBLIC verdicts.
+The 3 real issues are found with an empty `markers` list: A's email is learned from
+`/rest/user/whoami`, and both `/api/Users` rows become LEAK on their own. The fourth finding,
+ANON on a product page, is a public resource. That is the price of not hiding IDORs that need
+no login at all.
+
+How it got here:
+
+1. The first version reported 11 candidates. 7 were "own data" or public pages, which led to
+   the SAME and PUBLIC verdicts (3 findings, all real).
+2. An independent review by a second model found that the PUBLIC rule also hid unauthenticated
+   IDORs, and that a real browser HAR would break it in several places (split HTTP/2 cookies,
+   `/logout` replay, subdomain scope). That review led to ANON and most of the safety defaults.
 
 The HAR was generated by a script calling the API as A, not captured from a browser.
 
@@ -153,7 +185,10 @@ endpoint, then checks that each one gets the right verdict.
 - Object IDs are detected in the URL only (numbers, UUIDs, long tokens with digits). An IDOR
   whose ID sits in a POST or GraphQL body, or uses a name instead of an ID, shows up as SAME.
   Markers still catch it as LEAK.
-- PUBLIC needs an identity with no credentials (`"anon": {}`) in the config.
+- PUBLIC and ANON need an identity with no credentials (`"anon": {}`) in the config.
+- With `--unsafe`, A's request is sent first. If it deletes or consumes the object, B's replay
+  fails and a real IDOR reads as BLOCKED. Write-method testing is not this tool's strength.
+- Not yet tested on a HAR exported from a real browser session.
 
 ## License
 
