@@ -66,6 +66,10 @@ def test_sensitive_fields():
     assert authzdiff.sensitive_fields(masked, masked) == []
     flags = '{"password": false, "api_key": "[REDACTED]", "secret": 0}'
     assert authzdiff.sensitive_fields(flags, flags) == []
+    i18n = '{"LABEL_PASSWORD": "Password", "FORGOT_PASSWORD": "Forgot your password?"}'
+    assert authzdiff.sensitive_fields(i18n, i18n) == []  # translation file, seen on a real HAR
+    diary = '{"secret": "alice secret for her diary"}'
+    assert authzdiff.sensitive_fields(diary, diary, public=False) == ["secret"]  # behind login
 
 
 def test_review_fixes():

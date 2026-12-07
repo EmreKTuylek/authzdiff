@@ -25,7 +25,8 @@ NEVER_METHODS = {"HEAD", "OPTIONS"}
 # GETs that still change state: replaying /logout as A and B kills both sessions and turns
 # every later row into a false BLOCKED. Matched against path and query.
 DANGEROUS = (r"log-?out|sign-?out|log-?off|revoke|unsubscribe|delete|remove|destroy|"
-             r"callback|/oauth|reset|confirm|activate|verify")
+             r"callback|/oauth|reset|confirm|activate|verify|"
+             r"/socket\.io/|/sockjs/")  # long-polling transports: session-bound noise, no data
 # Credentials removed from A's request before an identity's own are added.
 DEFAULT_STRIP = ["Cookie", "Authorization", "Proxy-Authorization", "X-API-Key", "X-Auth-Token",
                  "X-Access-Token", "X-CSRF-Token", "X-XSRF-Token"]
@@ -450,19 +451,31 @@ def is_secret_key(key):
 MASKED = re.compile(r"[*•]|redact|hidden|masked|^x+$|^null$|^none$", re.I)
 
 
-def sensitive_fields(a_body, other_body):
+def sensitive_fields(a_body, other_body, public=True):
     """Credential-like fields (password, api_key, secret...) that another identity receives
     with the very values A gets: excessive data exposure (OWASP API3), whatever the auth
-    verdict. Key names only, never the values, so the report does not repeat the secret."""
+    verdict. Key names only, never the values, so the report does not repeat the secret.
+    `public`: anonymous gets this response too, so prose values are UI text, not secrets."""
     try:
         fa, fo = flatten(json.loads(a_body)), flatten(json.loads(other_body))
     except (ValueError, RecursionError):
         return []
     return sorted({_leaf(p) for p, v in fo.items()
-                   if SENSITIVE_KEY.match(_leaf(p) or "")
-                   and isinstance(v, (str, int)) and not isinstance(v, bool) and v not in ("", 0)
-                   and not (isinstance(v, str) and MASKED.search(v))  # ****1111, [REDACTED]
+                   if SENSITIVE_KEY.match(_leaf(p) or "") and _secret_value(_leaf(p), v, public)
                    and fa.get(p) == v})
+
+
+def _secret_value(key, v, public=True):
+    """A value that could be a real secret. Not: empty, booleans, masks (****1111, [REDACTED])
+    and UI text from translation files (LABEL_PASSWORD: "Password", "Forgot your password?").
+    In a public response (a translation file) a value with spaces is prose, not a secret;
+    behind login it may be one (a private note). ponytail: public passphrases are missed."""
+    if isinstance(v, bool) or not isinstance(v, (str, int)) or v in ("", 0):
+        return False
+    if isinstance(v, int):
+        return True
+    return not (MASKED.search(v) or (public and any(c.isspace() for c in v))
+                or v.lower().strip("?.!:") in key.lower().split("_"))
 
 
 def run(requests, config, opener, delay=1.0, threshold=0.9, learn=True, same=True,
@@ -517,6 +530,9 @@ def run(requests, config, opener, delay=1.0, threshold=0.9, learn=True, same=Tru
 
     # second pass: A's learned values showing up in someone else's response.
     for row, (b_body, others) in zip(rows, bodies):
+        # anonymous gets it too (before this pass rewrites verdicts): prose there is UI text
+        public = any(row["results"][n]["verdict"] in ("PUBLIC", "ANON")
+                     for n in row["results"] if not identities.get(n))
         for name, res in row["results"].items():
             body = others[name][1]
             hits = sorted(m for m in learned if m in body and m in b_body)
@@ -524,7 +540,7 @@ def run(requests, config, opener, delay=1.0, threshold=0.9, learn=True, same=Tru
                 res["verdict"], res["leaked"] = "LEAK", hits
             # only where the other identity got A's response (not its own, CHECK), since two
             # accounts can share a value by chance; equal values are still required
-            exposed = (sensitive_fields(b_body, body)
+            exposed = (sensitive_fields(b_body, body, public)
                        if res["verdict"] in ("PUBLIC", "ANON", "LIKELY", "SAME") else [])
             if exposed:
                 res["verdict"], res["leaked"] = "EXPOSED", exposed
