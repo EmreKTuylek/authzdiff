@@ -65,7 +65,7 @@ To see every replay in Burp's history, add `--proxy http://127.0.0.1:8080 --inse
 | --- | --- | --- |
 | `-s, --scope` | required | Target host, matched exactly (case-insensitive). Other hosts are skipped |
 | `--subdomains` | off | Also replay to subdomains. B's credentials go there too, so check the program's scope first |
-| `--exclude` | logout, delete, oauth, reset… | Regex on path+query of requests to skip. `''` disables it |
+| `--exclude` | logout, login, delete, oauth, reset… | Regex on path+query of requests to skip. `''` disables it |
 | `--dry-run` | off | Print what would be replayed, send nothing |
 | `--delay` | `1.0` | Seconds between requests |
 | `--threshold` | `0.9` | Body similarity needed for LIKELY |
@@ -294,6 +294,25 @@ Two things this lab changed in the report:
 - The admin action itself answers `302 → /admin`. The warning used to count that as a dead
   session too. Now a redirect counts only when it points at a login-like path.
 
+### Two more PortSwigger labs: the action is a POST
+
+Same setup (admin HAR promoting `carlos`, wiener HAR for its session), now with `--unsafe`
+because the admin action is a POST.
+
+| Lab | Admin's requests replayed as wiener | Result |
+| --- | --- | --- |
+| [Method-based access control can be circumvented](https://portswigger.net/web-security/access-control/lab-method-based-access-control-can-be-circumvented) | `POST /admin-roles` → 401, retried as `GET /admin-roles?username=carlos&action=upgrade` → `302 → /admin` | **LIKELY**, `[refused as POST, accepted as GET]` |
+| [Multi-step process with no access control on one step](https://portswigger.net/web-security/access-control/lab-multi-step-process-with-no-access-control-on-one-step) | step 1 `POST /admin-roles` → 401; step 2 `POST /admin-roles` with `confirmed=true` → `302 → /admin` | **LIKELY** on step 2 only |
+
+One finding per lab, each the lab's bug, each checked by hand (anonymous gets 401 on all of
+them). The method-based one is found only because of [method swap](#method-swap), which was
+written for it and tested on a fake app first.
+
+What these HARs changed: with `--unsafe`, A's own `POST /login` (A's password in the body)
+would have been replayed with wiener's cookie, which can log that session in as A and turn
+every later row into a false finding. Login and sign-in requests are now in the default
+`--exclude`.
+
 ## Test
 
 ```bash
@@ -320,7 +339,7 @@ endpoint that leaks passwords…) and checks that each gets the right verdict.
 - PUBLIC and ANON need an identity with no credentials (`"anon": {}`) in the config.
 - With `--unsafe`, A's request is sent first. If it deletes or consumes the object, B's replay
   fails and a real IDOR reads as BLOCKED. Write-method testing is not this tool's strength.
-- Tested on real browser HARs of local Juice Shop and one PortSwigger lab, not yet on a
+- Tested on real browser HARs of local Juice Shop and three PortSwigger labs, not yet on a
   bug bounty target.
 
 ## License

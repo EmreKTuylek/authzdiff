@@ -2,6 +2,7 @@
 Fake app modelled on PortSwigger's "Method-based access control can be circumvented" lab."""
 import json
 import os
+import re
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -57,6 +58,10 @@ def test_as_get():
     assert authzdiff.as_get("http://t/r", '{"a": {"nested": 1}}', "application/json") is None
     assert authzdiff.as_get("http://t/r", "<xml/>", "text/xml") is None
     assert authzdiff.as_get("http://t/r", None, form) is None
+    # A's login POST must never be replayed with B's cookie (it can turn B's session into A's)
+    danger = re.compile(authzdiff.DANGEROUS, re.I)
+    assert danger.search("/login?") and danger.search("/api/sign-in?")
+    assert not danger.search("/api/loginHistory?") and not danger.search("/admin-roles?")
 
 
 def test_method_swap_end_to_end():

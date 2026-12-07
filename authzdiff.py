@@ -26,7 +26,8 @@ NEVER_METHODS = {"HEAD", "OPTIONS"}
 # every later row into a false BLOCKED. Matched against path and query.
 DANGEROUS = (r"log-?out|sign-?out|log-?off|revoke|unsubscribe|delete|remove|destroy|"
              r"callback|/oauth|reset|confirm|activate|verify|"
-             r"/socket\.io/|/sockjs/")  # long-polling transports: session-bound noise, no data
+             r"/socket\.io/|/sockjs/|"  # long-polling transports: session-bound noise, no data
+             r"/(log-?in|sign-?in)\b")  # A's login POST sent with B's cookie can turn B into A
 # Credentials removed from A's request before an identity's own are added.
 DEFAULT_STRIP = ["Cookie", "Authorization", "Proxy-Authorization", "X-API-Key", "X-Auth-Token",
                  "X-Access-Token", "X-CSRF-Token", "X-XSRF-Token"]
