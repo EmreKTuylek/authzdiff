@@ -89,8 +89,20 @@ def test_review_fixes():
     assert authzdiff.gql_ids(op) == ["12345"]
 
 
+def test_expired_warning_ignores_action_redirects():
+    def row(status, redirect=None):
+        res = {"status": 401, "verdict": "BLOCKED", "similarity": 0.0, "leaked": []}
+        return {"method": "GET", "url": "http://t/x", "base_status": status, "results": {"B": res},
+                **({"redirect": redirect} if redirect else {})}
+    md = authzdiff.report([row(200), row(302, "/admin")], ["B"])
+    assert "Warning" not in md  # 302 -> /admin is what the admin action answers
+    md = authzdiff.report([row(302, "/login?next=/x"), row(401)], ["B"])
+    assert "not 2xx on 2 request" in md
+
+
 if __name__ == "__main__":
     test_sensitive_fields()
     test_review_fixes()
+    test_expired_warning_ignores_action_redirects()
     test_public_directory_is_not_a_leak_but_exposed_passwords_are()
     print("OK")

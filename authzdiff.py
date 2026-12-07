@@ -449,6 +449,7 @@ def is_secret_key(key):
 
 
 MASKED = re.compile(r"[*•]|redact|hidden|masked|^x+$|^null$|^none$", re.I)
+LOGIN_URL = re.compile(r"log-?in|sign-?in|auth|sso|session", re.I)  # ponytail: path heuristic
 
 
 def sensitive_fields(a_body, other_body, public=True):
@@ -489,7 +490,9 @@ def run(requests, config, opener, delay=1.0, threshold=0.9, learn=True, same=Tru
         base_headers = {**r["headers"], **extra}
         base = send(opener, r["method"], r["url"], base_headers, r["body"])
         row = {"method": r["method"], "url": r["url"], "base_status": base[0], "results": {},
-               **({"graphql": r["graphql"]} if r.get("graphql") else {})}
+               **({"graphql": r["graphql"]} if r.get("graphql") else {}),
+               **({"redirect": base[1][len("<redirect "):-1]}
+                  if base[1].startswith("<redirect ") else {})}
         if r.get("graphql") and gql_denied(base[1]):
             row["base_denied"] = True  # A's own replay refused: the HAR session may be dead
         others = {}
@@ -740,7 +743,10 @@ def report(rows, identities):
              "`*` = measured against the peer's own response from its HAR (--peer).", ""]
     swaps = [row for row in rows if row.get("via") == "swap"]
     rows = [row for row in rows if row.get("via") != "swap"]
-    dead = sum(not 200 <= row["base_status"] < 300 or "base_denied" in row for row in rows)
+    # an action's redirect (302 -> /admin) is A's normal answer; a bounce to login is not
+    dead = sum((not 200 <= row["base_status"] < 300
+                and not (row.get("redirect") and not LOGIN_URL.search(row["redirect"])))
+               or "base_denied" in row for row in rows)
     if dead:
         lines += [f"> **Warning:** A's own replay is not 2xx on {dead} request(s). The HAR "
                   "session may have expired; BLOCKED on those rows proves nothing.", ""]

@@ -257,6 +257,35 @@ Result, 6 findings:
 
 No false LEAK or EXPOSED. The 3 ANON rows are the trade-off described above.
 
+### A PortSwigger lab: Referer-based access control (BFLA)
+
+[This lab](https://portswigger.net/web-security/access-control/lab-referer-based-access-control)
+lets an admin promote users with `GET /admin-roles?username=…&action=upgrade` and checks only
+that the `Referer` points at the admin panel. Two Chrome HARs: `administrator` browsing the
+admin panel and promoting `carlos`, and `wiener` logging in (only to supply its session).
+
+```bash
+python authzdiff.py admin.har -c config.json -s <lab-id>.web-security-academy.net --no-same
+```
+
+| Request | wiener | anon |
+| --- | --- | --- |
+| `/admin` | BLOCKED (401) | BLOCKED (401) |
+| `/admin-roles?username=carlos&action=upgrade` | **LIKELY**: same `302 → /admin` as the admin | BLOCKED (401) |
+
+One finding, and it is the lab's bug. Checked by hand: wiener with the admin page's `Referer`
+gets `302 → /admin` (the upgrade runs), without it `401`. AuthzDiff finds it because it
+replays A's request with A's non-credential headers, `Referer` included, and swaps only the
+session. `--no-same` is needed here: the URL has no object ID, so without it the row would be
+SAME. Redirects are compared by their `Location`, so a bounce to `/login` never matches.
+
+Two things this lab changed in the report:
+
+- A browser HAR also holds requests made *before* login, with the pre-login session. They come
+  back as A's own redirect to `/login`, and the "session may have expired" warning counts them.
+- The admin action itself answers `302 → /admin`. The warning used to count that as a dead
+  session too. Now a redirect counts only when it points at a login-like path.
+
 ## Test
 
 ```bash
@@ -282,7 +311,8 @@ endpoint that leaks passwords…) and checks that each gets the right verdict.
 - PUBLIC and ANON need an identity with no credentials (`"anon": {}`) in the config.
 - With `--unsafe`, A's request is sent first. If it deletes or consumes the object, B's replay
   fails and a real IDOR reads as BLOCKED. Write-method testing is not this tool's strength.
-- Tested on one real browser HAR (Chrome, local Juice Shop), not yet on a live target.
+- Tested on real browser HARs of local Juice Shop and one PortSwigger lab, not yet on a
+  bug bounty target.
 
 ## License
 
