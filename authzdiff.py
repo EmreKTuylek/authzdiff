@@ -15,7 +15,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlsplit
 
 # Only GET by default: it changes nothing and has a body to compare. HEAD and OPTIONS
 # (CORS preflight) return empty 2xx bodies for anyone and would all read as LIKELY,
@@ -303,6 +303,30 @@ def swap_identity(headers, strip, identity):
     return out
 
 
+def as_get(url, body, content_type):
+    """The URL with a form or flat JSON body moved into the query string, for retrying a
+    refused POST as GET (role checks that only guard POST). None if the body does not fit."""
+    if not body:
+        return None
+    ctype = (content_type or "").lower()
+    if "x-www-form-urlencoded" in ctype:
+        params = parse_qsl(body, keep_blank_values=True)
+    elif "json" in ctype:
+        try:
+            data = json.loads(body)
+        except ValueError:
+            return None
+        if not isinstance(data, dict) or any(isinstance(v, (dict, list)) for v in data.values()):
+            return None
+        params = [(k, json.dumps(v) if isinstance(v, bool) or v is None else str(v))
+                  for k, v in data.items()]
+    else:
+        return None
+    s = urlsplit(url)
+    query = "&".join(filter(None, [s.query, urlencode(params)]))
+    return s._replace(query=query).geturl()
+
+
 def judge(base, other, markers, threshold, volatile=()):
     """Return (verdict, similarity, leaked markers) for one replay against the baseline."""
     (b_status, b_body), (o_status, o_body) = base, other
@@ -498,12 +522,27 @@ def run(requests, config, opener, delay=1.0, threshold=0.9, learn=True, same=Tru
         others = {}
         for name, identity in identities.items():
             time.sleep(delay)
-            other = others[name] = send(opener, r["method"], r["url"],
-                                        swap_identity(base_headers, strip, identity), r["body"])
+            headers = swap_identity(base_headers, strip, identity)
+            other = others[name] = send(opener, r["method"], r["url"], headers, r["body"])
             verdict, sim, leaked = judge(base, other, markers, threshold, volatile)
+            swapped = None
+            # refused as POST: retry once as GET, which some role checks forget to guard
+            if verdict == "BLOCKED" and r["method"] == "POST" and not r.get("graphql"):
+                ctype = next((v for k, v in headers.items() if k.lower() == "content-type"), "")
+                url = as_get(r["url"], r["body"], ctype)
+                if url:
+                    time.sleep(delay)
+                    alt = send(opener, "GET", url, {k: v for k, v in headers.items()
+                               if k.lower() not in ("content-type", "content-length")}, None)
+                    v2 = judge(base, alt, markers, threshold, volatile)
+                    # CHECK is usually the form page GET renders, not the action: ignore it
+                    if v2[0] in ("LIKELY", "LEAK"):
+                        other = others[name] = alt
+                        (verdict, sim, leaked), swapped = v2, "GET"
             row["results"][name] = {"status": other[0], "verdict": verdict,
                                     "similarity": round(sim, 2), "leaked": leaked,
-                                    "compare": similarity(base[1], other[1], volatile)[1]}
+                                    "compare": similarity(base[1], other[1], volatile)[1],
+                                    **({"method": swapped} if swapped else {})}
             if r.get("graphql") and verdict not in ("BLOCKED", "LEAK") and gql_denied(other[1]):
                 row["results"][name].update(verdict="BLOCKED", reason=GQL_DENIED_REASON)
         refine(row, identities, same)
@@ -760,6 +799,8 @@ def report(rows, identities):
         what = "fields" if res["verdict"] == "EXPOSED" else "leaked"
         extra = f", {what}: {', '.join(res['leaked'])}" if res["leaked"] else ""
         tag = f" [swap, {row['owner']}'s object]" if row.get("via") == "swap" else ""
+        if res.get("method"):
+            tag += f" [refused as {row['method']}, accepted as {res['method']}]"
         lines.append(f"- **{res['verdict']}** `{row['method']} {label(row)}` "
                      f"as {name}{tag}: {res['status']} (similarity {res['similarity']}{extra})")
     lines += ["", "## All requests", "",
@@ -769,6 +810,7 @@ def report(rows, identities):
         cells = [f"{row['results'][n]['verdict']}{'*' if row['results'][n].get('basis') else ''} "
                  f"{row['results'][n]['status']}"
                  + (f" ({row['results'][n]['reason']})" if row['results'][n].get("reason") else "")
+                 + (f" as {row['results'][n]['method']}" if row['results'][n].get("method") else "")
                  for n in identities]
         lines.append(f"| {i} | `{row['method']} {label(row)}` | {row['base_status']} | "
                      + " | ".join(cells) + " |")

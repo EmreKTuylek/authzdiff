@@ -69,7 +69,7 @@ To see every replay in Burp's history, add `--proxy http://127.0.0.1:8080 --inse
 | `--dry-run` | off | Print what would be replayed, send nothing |
 | `--delay` | `1.0` | Seconds between requests |
 | `--threshold` | `0.9` | Body similarity needed for LIKELY |
-| `--unsafe` | off | Also replay POST/PUT/PATCH/DELETE. **They can change data** |
+| `--unsafe` | off | Also replay POST/PUT/PATCH/DELETE. **They can change data**. A POST refused for another identity is retried once as GET (see [Method swap](#method-swap)) |
 | `--no-same` | off | Keep LIKELY on URLs without an object ID. Use it for admin-vs-user (BFLA) runs |
 | `--no-learn` | off | Do not learn A's markers from ID-less endpoints |
 | `--peer NAME=PATH` | none | A HAR of identity NAME browsing its *own* objects. See [Peer HAR](#peer-har) |
@@ -144,6 +144,14 @@ POST requests to a GraphQL endpoint are replayed only when every operation in th
 `query`. Mutations, subscriptions, introspection and persisted-query hashes are skipped, so
 GraphQL testing stays read-only without `--unsafe`. Object IDs are read from `variables`, and a
 200 with `errors` and null `data` counts as BLOCKED (GraphQL's usual way to say no).
+
+### Method swap
+
+Some role checks guard only the method the UI uses. With `--unsafe`, when another identity's
+POST is BLOCKED, AuthzDiff sends the same action once more as GET, with a form or flat JSON
+body moved into the query string. The retry counts only if it gets A's own answer (LIKELY or
+LEAK), so a GET that just renders the form page is not a bypass. The report marks such a row
+`[refused as POST, accepted as GET]`.
 
 ## Verdicts
 
@@ -293,6 +301,7 @@ python test_authzdiff.py   # core verdicts, safety defaults
 python test_graphql.py     # GraphQL replay, SARIF
 python test_swap.py        # --peer pairing and ID swap
 python test_exposure.py    # EXPOSED, public-value filter
+python test_method.py      # POST refused, GET accepted
 python bench/test_score.py # benchmark scorer math
 ```
 
